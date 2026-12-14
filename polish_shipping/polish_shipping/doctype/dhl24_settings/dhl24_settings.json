@@ -11,7 +11,6 @@
   "password",
   "column_break_api",
   "account_number",
-  "use_sandbox",
   "services_section",
   "product_ah",
   "product_pr",
@@ -65,13 +64,6 @@
    "label": "SAP Number",
    "length": 7,
    "mandatory_depends_on": "enabled"
-  },
-  {
-   "default": "0",
-   "description": "Send the requests to sandbox.dhl24.com.pl, for a sandbox account",
-   "fieldname": "use_sandbox",
-   "fieldtype": "Check",
-   "label": "Use Sandbox"
   },
   {
    "description": "The services shown with the shipping rates of a Shipment",
@@ -176,7 +168,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-11-02 12:00:00.000000",
+ "modified": "2026-12-13 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Polish Shipping",
  "name": "DHL24 Settings",

@@ -27,7 +27,7 @@ Installing the app installs ERPNext Shipping with it.
 #### Setup
 
 1. Ask DHL for WebAPI access, through the contact form on [dhl24.com.pl](https://dhl24.com.pl/pl/pomoc-techniczna/bledy.html#contact) with the category "WebAPI - uzyskanie dostępu". DHL gives you a username (the WebAPI key) and a password, and your account has a SAP number, the customer number DHL bills.
-2. Open **DHL24 Settings**, enter the username, password and SAP Number, and tick **Enabled**. Saving checks the username and password with DHL24. Tick **Use Sandbox** for a sandbox account of DHL24, which books nothing real.
+2. Open **DHL24 Settings**, enter the username, password and SAP Number, and tick **Enabled**. Saving checks the username and password with DHL24. The app always books with DHL24's production: its sandbox is used only by the live tests (see Tests below), and no setting switches to it.
 3. Pick the services Shipments can be booked with: Domestic (AH), Premium, Domestic 09 and 12, and Evening Delivery.
 
 The other settings:
@@ -90,11 +90,24 @@ Pre-commit is configured to use the following tools for checking and formatting 
 
 To add a provider, subclass `ShippingProvider` of ERPNext Shipping and register it under `shipping_providers` in `hooks.py`, as DHL24 is. `polish_shipping/utils/address.py` has helpers that Polish carriers share, for street and house numbers, phone numbers and postcodes.
 
+### Tests
+
+`bench --site <site> run-tests --app polish_shipping` runs the tests, which never reach DHL24: they answer for it from memory, and under a test the DHL24 client refuses any request that wasn't mocked.
+
+The **live tests** (`polish_shipping/tests/live/`) reach DHL24's sandbox for real: they check the account, ask a price, book shipments marked as tests, print their labels, track them, book a courier, and cancel it all, deleting the shipments in the sandbox. They are skipped unless `LIVE_TESTS=1` is set along with their secrets, the WebAPI username, password and SAP Number of a DHL24 sandbox account:
+
+- `DHL_SANDBOX_USERNAME`
+- `DHL_SANDBOX_PASSWORD`
+- `DHL_SANDBOX_ACCOUNT`
+
+They build DHL24 Settings from these in the test's transaction, which is rolled back, and they reach the sandbox only: the client refuses DHL24's production under any test. On the development bench, the secrets go in `development/live-tests.env`, and `development/CLAUDE.md` ("Live tests") says how to run them.
+
 ### CI
 
 This app can use GitHub Actions for CI. The following workflows are configured:
 
 - CI: Installs ERPNext, ERPNext Shipping and this app, and runs the tests on every push to the `develop` branch and on pull requests. ERPNext Shipping comes from the repository and branch set at the top of `.github/workflows/ci.yml`.
+- Live tests: `.github/workflows/live.yml`, a copy of CI that runs the tests with `LIVE_TESTS=1` and the secrets of the repository's GitHub Environment `live` (Settings, Environments), started by hand (Actions, Live tests, Run workflow), and weekly when `develop` has commits since the last run, never on a push or a pull request. A failure doesn't block merging: it says DHL24's sandbox changed, or the account no longer works.
 - Linters: Runs [Frappe Semgrep Rules](https://github.com/frappe/semgrep-rules) and [pip-audit](https://pypi.org/project/pip-audit/) on every pull request.
 
 ### License

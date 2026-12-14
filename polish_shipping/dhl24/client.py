@@ -1,11 +1,18 @@
 """
 The DHL24 WebAPI (https://dhl24.com.pl/pl/webapi2/doc.html), a SOAP service, through zeep. The requests are
 built by `request.py`.
+
+Frappe always calls DHL24's production, and nothing switches that: no setting, site config or flag. Its sandbox
+is for live tests only (`polish_shipping/tests/live`, development/CLAUDE.md's "Live tests"): under a test the
+client takes the sandbox's WSDL, and its transport refuses any request, unless a live test makes it, and then
+to the sandbox only.
 """
 
 import base64
 from itertools import batched
+from urllib.parse import urlparse
 
+import frappe
 from frappe import _
 from frappe.utils import cint, flt
 from lxml.etree import XMLSyntaxError
@@ -15,7 +22,9 @@ from zeep.exceptions import Fault, TransportError
 from zeep.transports import Transport
 
 PRODUCTION_WSDL = "https://dhl24.com.pl/webapi2"
+# For live tests only, never for Frappe: see get_wsdl
 SANDBOX_WSDL = "https://sandbox.dhl24.com.pl/webapi2"
+SANDBOX_HOST = "sandbox.dhl24.com.pl"
 
 # DHL24 takes at most 3 shipments, or labels, in one request
 BATCH_SIZE = 3
@@ -42,6 +51,10 @@ class DHL24UnreachableError(Exception):
 		super().__init__(self.message)
 
 
+class DHL24TestRequestError(RuntimeError):
+	"""A test that would have reached DHL24 without mocking it, or a live test that would have reached production"""
+
+
 class AuthData(dict):
 	"""
 	The authData of a request, which leaves its password out of what is printed of it. Frappe logs a traceback
@@ -54,6 +67,39 @@ class AuthData(dict):
 	__str__ = __repr__
 
 
+def get_wsdl() -> str:
+	"""
+	DHL24's production, always. A test gets the sandbox's, which only a live test reaches (GuardedTransport), so
+	no test ever reaches production.
+	"""
+	return SANDBOX_WSDL if frappe.in_test else PRODUCTION_WSDL
+
+
+class GuardedTransport(Transport):
+	"""
+	zeep's transport, which keeps tests off DHL24: a test mocks DHL24 (with a transport of its own), and only a
+	live test reaches it, and its sandbox only. Outside tests it is zeep's transport, unchanged.
+	"""
+
+	def load(self, url):
+		check_test_request(url)
+		return super().load(url)
+
+	def post_xml(self, address, envelope, headers):
+		check_test_request(address)
+		return super().post_xml(address, envelope, headers)
+
+
+def check_test_request(url: str):
+	"""Refuse a request under a test, unless a live test makes it to the sandbox"""
+	if not frappe.in_test:
+		return
+	if not frappe.flags.live_test:
+		raise DHL24TestRequestError(f"Tests must not call DHL24, mock it: {url}")
+	if urlparse(url).hostname != SANDBOX_HOST:
+		raise DHL24TestRequestError(f"Live tests must not call DHL24's production: {url}")
+
+
 def get_soap_client(wsdl: str) -> Client:
 	"""
 	The zeep client of a WSDL. It is kept for the life of the process, as zeep reads the WSDL with a request
@@ -64,7 +110,7 @@ def get_soap_client(wsdl: str) -> Client:
 			_soap_clients[wsdl] = Client(
 				wsdl,
 				settings=Settings(strict=False, xml_huge_tree=True),
-				transport=Transport(timeout=30, operation_timeout=60),
+				transport=GuardedTransport(timeout=30, operation_timeout=60),
 			)
 		except UNREACHABLE as e:
 			raise DHL24UnreachableError(e) from None
@@ -75,7 +121,7 @@ class DHL24Client:
 	"""The DHL24 WebAPI, with the account of DHL24 Settings"""
 
 	def __init__(self, settings):
-		self.soap = get_soap_client(SANDBOX_WSDL if settings.use_sandbox else PRODUCTION_WSDL)
+		self.soap = get_soap_client(get_wsdl())
 		self.auth = AuthData(username=settings.username, password=settings.get_password("password"))
 
 	def call(self, operation: str, **kwargs):

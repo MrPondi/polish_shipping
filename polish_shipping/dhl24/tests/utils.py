@@ -17,7 +17,6 @@ SETTINGS = {
 	"enabled": 1,
 	"username": "_Test DHL24",
 	"account_number": "1234567",
-	"use_sandbox": 1,
 	"product_ah": 1,
 	"product_pr": 0,
 	"product_09": 0,

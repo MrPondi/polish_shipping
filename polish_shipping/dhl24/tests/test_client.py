@@ -17,11 +17,15 @@ from zeep.transports import Transport
 from polish_shipping.dhl24 import client as dhl24_client
 from polish_shipping.dhl24 import request
 from polish_shipping.dhl24.client import (
+	PRODUCTION_WSDL,
 	SANDBOX_WSDL,
 	DHL24Client,
 	DHL24Error,
+	DHL24TestRequestError,
 	DHL24UnreachableError,
+	GuardedTransport,
 	get_items,
+	get_wsdl,
 )
 
 WSDL = Path(__file__).parent / "fixtures" / "webapi2.wsdl"
@@ -95,7 +99,7 @@ class TestDHL24Client(UnitTestCase):
 		patcher = patch.dict(dhl24_client._soap_clients, {SANDBOX_WSDL: self.soap})
 		patcher.start()
 		self.addCleanup(patcher.stop)
-		return DHL24Client(FakeSettings(use_sandbox=1, username="_Test user"))
+		return DHL24Client(FakeSettings(username="_Test user"))
 
 	def test_shipment_is_created(self):
 		client = self.make_client(
@@ -269,3 +273,54 @@ class TestDHL24Client(UnitTestCase):
 		"""The frames of zeep and requests, whose variables hold the password, aren't in the traceback"""
 		self.assertIsNone(error.__cause__)
 		self.assertTrue(error.__suppress_context__)
+
+
+PRODUCTION_ADDRESS = "https://dhl24.com.pl/webapi2/provider/service.html?ws=1"
+SANDBOX_ADDRESS = "https://sandbox.dhl24.com.pl/webapi2/provider/service.html?ws=1"
+
+
+class TestDHL24Production(UnitTestCase):
+	"""Frappe calls DHL24's production, always; tests never do, and only live tests reach the sandbox"""
+
+	def setUp(self):
+		super().setUp()
+		self.addCleanup(setattr, frappe.flags, "live_test", frappe.flags.live_test)
+		frappe.flags.live_test = False
+		# zeep's own sending, which the guard passes a request on to
+		patcher = patch.object(Transport, "post_xml", return_value="answer")
+		self.post_xml = patcher.start()
+		self.addCleanup(patcher.stop)
+
+	def test_frappe_calls_production_whatever_the_flags(self):
+		with patch.object(frappe, "in_test", False):
+			for live_test in (False, True):
+				frappe.flags.live_test = live_test
+				self.assertEqual(get_wsdl(), PRODUCTION_WSDL)
+				self.assertEqual(GuardedTransport().post_xml(PRODUCTION_ADDRESS, None, {}), "answer")
+
+	def test_a_test_gets_the_sandbox(self):
+		for live_test in (False, True):
+			frappe.flags.live_test = live_test
+			self.assertEqual(get_wsdl(), SANDBOX_WSDL)
+
+	def test_a_test_that_didnt_mock_dhl24_is_refused(self):
+		for address in (SANDBOX_ADDRESS, PRODUCTION_ADDRESS):
+			with self.assertRaisesRegex(DHL24TestRequestError, "Tests must not call DHL24"):
+				GuardedTransport().post_xml(address, None, {})
+			with self.assertRaisesRegex(DHL24TestRequestError, "Tests must not call DHL24"):
+				GuardedTransport().load(address)
+		self.post_xml.assert_not_called()
+
+	def test_a_live_test_reaches_the_sandbox_only(self):
+		frappe.flags.live_test = True
+		self.assertEqual(GuardedTransport().post_xml(SANDBOX_ADDRESS, None, {}), "answer")
+		with self.assertRaisesRegex(DHL24TestRequestError, "production"):
+			GuardedTransport().post_xml(PRODUCTION_ADDRESS, None, {})
+		with self.assertRaisesRegex(DHL24TestRequestError, "production"):
+			GuardedTransport().load(PRODUCTION_WSDL)
+		self.post_xml.assert_called_once()
+
+	def test_a_client_that_isnt_mocked_doesnt_read_the_wsdl(self):
+		with patch.dict(dhl24_client._soap_clients, clear=True):
+			with self.assertRaisesRegex(DHL24TestRequestError, "Tests must not call DHL24"):
+				DHL24Client(FakeSettings(username="_Test user"))
