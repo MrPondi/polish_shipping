@@ -76,6 +76,12 @@ def make_pdf() -> bytes:
 
 
 def make_address(title: str, address_line1: str = "ul. Prosta 12/4", **values) -> str:
+	# An Address is rendered by an Address Template on save, and a site the setup wizard never ran on
+	# (CI's) has none: Frappe fills a blank one with its own default, and makes it the default
+	if not frappe.db.exists("Address Template", "Poland") and not frappe.db.exists(
+		"Address Template", {"is_default": 1}
+	):
+		frappe.get_doc({"doctype": "Address Template", "country": "Poland"}).insert()
 	address = frappe.get_doc(
 		{
 			"doctype": "Address",
