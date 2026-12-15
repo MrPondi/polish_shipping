@@ -1,14 +1,15 @@
 name: Live tests
 
 # The tests that reach real services (polish_shipping/tests/live: DHL24's sandbox), with the secrets of the GitHub Environment "live"
-# (MrPondi/woocommerce_conduit's shared app-live.yml). Started by hand (Actions, Live tests, Run workflow), and weekly when
-# the branch has commits since the last run; never on a push or a pull request. A test whose secrets are
-# missing is skipped, saying which. development/CLAUDE.md, "Live tests", is the convention every app follows.
+# (MrPondi/woocommerce_conduit's shared app-live.yml). Started by hand (Actions, Live tests, Run workflow), and monthly when
+# the branch has commits since the last run; never on a push or a pull request. Rarely, as every DHL24 sandbox
+# booking emails the account twice. A test whose secrets are missing is skipped, saying which. development/CLAUDE.md, "Live tests", is the convention every app follows.
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '37 5 * * 1'
+    # The 1st of the month (cron ORs a day of the month with a weekday, so it can't say "the first Monday")
+    - cron: '37 5 1 * *'
 
 # One run at a time, so two don't share the sandbox
 concurrency:
