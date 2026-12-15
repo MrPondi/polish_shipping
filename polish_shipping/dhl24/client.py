@@ -29,6 +29,9 @@ SANDBOX_HOST = "sandbox.dhl24.com.pl"
 # DHL24 takes at most 3 shipments, or labels, in one request
 BATCH_SIZE = 3
 
+# getMyShipments answers with at most 100 shipments, and takes an offset for the next ones
+MY_SHIPMENTS_PAGE = 100
+
 # What reaching DHL24 can fail with: no answer, an HTTP error, or an answer that isn't XML
 UNREACHABLE = (RequestException, TransportError, XMLSyntaxError)
 
@@ -190,6 +193,33 @@ class DHL24Client:
 	def get_my_shipments_count(self, created_from: str, created_to: str) -> int:
 		"""How many shipments the account created in the days given"""
 		return cint(self.call("getMyShipmentsCount", createdFrom=created_from, createdTo=created_to))
+
+	def get_my_shipments(self, created_from: str, created_to: str) -> list:
+		"""
+		The shipments the account created in the days given, at most 90 (ShipmentBasicData: shipmentId, created,
+		shipper, receiver, orderStatus). DHL24 gives them MY_SHIPMENTS_PAGE at a time.
+		"""
+		shipments = []
+		while True:
+			page = get_items(
+				self.call(
+					"getMyShipments", createdFrom=created_from, createdTo=created_to, offset=len(shipments)
+				)
+			)
+			shipments += page
+			if len(page) < MY_SHIPMENTS_PAGE:
+				return shipments
+
+	def get_labels_data(self, shipment_ids: list[str]) -> list:
+		"""
+		What DHL24 keeps of shipments (ItemToLabelDataResponse), their reference among it, 3 at a time like
+		their labels
+		"""
+		data = []
+		for batch in batched(shipment_ids, BATCH_SIZE, strict=False):
+			items = [{"shipmentId": shipment_id} for shipment_id in batch]
+			data += get_items(self.call("getLabelsData", itemsToLabelData={"item": items}))
+		return data
 
 	def get_pnp(self, date: str, shipment_type: str = "ALL") -> bytes:
 		"""

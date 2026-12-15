@@ -51,6 +51,7 @@ The list has no records of its own: its rows are read from the Shipments each ti
 Select rows, then use the Actions menu:
 
 - **Book** books the selected Shipments that aren't booked yet, with one service, in the background. The pickup date picked becomes the date of the DHL24 shipments and of the Shipments. With **Book a Courier**, one courier per pickup address comes for the selected Shipments that have none, in the hours given, and its number is kept on them. A summary then says what was booked, what wasn't and why, and opens the labels and DHL24's protocol of the day.
+  A Shipment is saved as booked as soon as DHL24 answers with its number, before its Delivery Notes are given the parcel service. When that fails, the Shipment stays booked: the summary says so, and so does a comment on the Shipment, which names the Error Log. When a booking stops before DHL24's answer is saved (the server restarted, say), DHL24 may have the shipment all the same. Each DHL24 shipment carries the name of its Shipment as its reference, so the next Book finds it and keeps it instead of booking a second one, and says so.
 - **Book Courier** books one courier for Shipments booked with DHL24 that are picked up from the same address.
 - **Print Labels** opens the labels of the selected Shipments in one PDF.
 
