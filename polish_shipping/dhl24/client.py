@@ -7,11 +7,14 @@ is for live tests only (`polish_shipping/tests/live`, development/CLAUDE.md's "L
 client takes the sandbox's WSDL, and its transport refuses any request, unless a live test makes it, and then
 to the sandbox only.
 
-A site calls DHL24 at all only when its site config says `integrations_live: 1`, so that a site restored or copied
-from another never books, deletes or tracks the other's shipments: a client can't be made without it (is_live).
+A site calls DHL24 at all only when its own site_config.json says `integrations_live` (1, true, yes or on), so
+that a site restored or copied from another never books, deletes or tracks the other's shipments: a client can't
+be made without it (is_live). common_site_config.json doesn't count: one setting there would switch on every site of
+the bench, the copies among them.
 """
 
 import base64
+import json
 from itertools import batched
 from urllib.parse import urlparse
 
@@ -35,8 +38,10 @@ BATCH_SIZE = 3
 # getMyShipments answers with at most 100 shipments, and takes an offset for the next ones
 MY_SHIPMENTS_PAGE = 100
 
-# The site config key, shared by the apps of this bench, without which a site calls no real service
+# The site config key, shared by the custom apps of this bench, without which a site calls no real service
 LIVE_SWITCH = "integrations_live"
+# The values that switch it on, as text and case aside; any other, or none, is off
+LIVE_VALUES = ("1", "true", "yes", "on")
 
 # What reaching DHL24 can fail with: no answer, an HTTP error, or an answer that isn't XML
 UNREACHABLE = (RequestException, TransportError, XMLSyntaxError)
@@ -87,8 +92,22 @@ class AuthData(dict):
 
 
 def is_live() -> bool:
-	"""Whether the site calls DHL24 (and the other real services): only when its site config says so"""
-	return bool(cint(frappe.conf.get(LIVE_SWITCH)))
+	"""Whether the site calls DHL24 (and the other real services): only when its own site config says so"""
+	value = get_own_site_config().get(LIVE_SWITCH)
+	return value is not None and str(value).strip().lower() in LIVE_VALUES
+
+
+def get_own_site_config() -> dict:
+	"""
+	The site's own site_config.json, without common_site_config.json, which frappe.conf merges in. A file that
+	can't be read is no config, so the switch is off.
+	"""
+	try:
+		with open(frappe.get_site_path("site_config.json")) as f:
+			config = json.load(f)
+	except (OSError, ValueError):
+		return {}
+	return config if isinstance(config, dict) else {}
 
 
 def require_live():

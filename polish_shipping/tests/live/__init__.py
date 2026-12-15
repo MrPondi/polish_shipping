@@ -18,9 +18,10 @@ from unittest.mock import patch
 import frappe
 from frappe.tests import IntegrationTestCase
 
+from polish_shipping.dhl24 import client as dhl24_client
+from polish_shipping.dhl24.client import LIVE_SWITCH
+
 SWITCH = "LIVE_TESTS"
-# The site config key every app checks before it calls a real service
-LIVE_SWITCH = "integrations_live"
 
 
 def live_tests_enabled() -> bool:
@@ -46,8 +47,13 @@ class LiveTestCase(IntegrationTestCase):
 		# What lets the app's clients through their guard against tests reaching a service
 		frappe.flags.live_test = True
 		cls.addClassCleanup(setattr, frappe.flags, "live_test", False)
-		# The site config's switch, without which no client calls a real service: on for the class, in memory
-		switch = patch.dict(frappe.conf, {LIVE_SWITCH: 1})
+		# The site config's switch, without which no client calls a real service: on for the class, in memory,
+		# as the client reads it from the site's own site_config.json
+		switch = patch.object(
+			dhl24_client,
+			"get_own_site_config",
+			return_value={**dhl24_client.get_own_site_config(), LIVE_SWITCH: 1},
+		)
 		switch.start()
 		cls.addClassCleanup(switch.stop)
 

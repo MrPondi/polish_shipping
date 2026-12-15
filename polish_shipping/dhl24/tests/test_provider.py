@@ -1,4 +1,5 @@
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,7 +21,7 @@ from polish_shipping.dhl24.provider import (
 	get_site_mark,
 	get_tracking_status,
 )
-from polish_shipping.dhl24.receiver import RECIPIENT_FIELD, get_receiver_preview
+from polish_shipping.dhl24.receiver import get_receiver_preview
 from polish_shipping.dhl24.tests.utils import (
 	DHL24TestCase,
 	live_switch,
@@ -375,21 +376,26 @@ class TestTrackingStatus(DHL24TestCase):
 		for status, codes in cases.items():
 			for code in codes:
 				with self.subTest(code=code):
-					self.assertEqual(get_tracking_status(code, "Przesyłka w drodze"), status)
+					self.assertEqual(get_tracking_status(code), status)
 
 	def test_codes_dhl_adds_to_delivered_and_returned(self):
-		self.assertEqual(get_tracking_status("DOR_XYZ", ""), "Delivered")
-		self.assertEqual(get_tracking_status("zwr_xyz", ""), "Returned")
+		self.assertEqual(get_tracking_status("DOR_XYZ"), "Delivered")
+		self.assertEqual(get_tracking_status("zwr_xyz"), "Returned")
 
-	def test_lost_or_damaged_by_its_description(self):
-		for description in ("Przesyłka zaginęła", "Przesyłka uszkodzona w transporcie", "Shipment lost"):
-			with self.subTest(description=description):
-				self.assertEqual(get_tracking_status("XYZ", description), "Lost")
-		# A later event says what became of it
-		self.assertEqual(get_tracking_status("DOR", "Przesyłka uszkodzona, doręczona"), "Delivered")
+	def test_a_damaged_or_lost_parcel_is_told_not_taken_for_a_status(self):
+		# DHL lists no code for it: its words are the tracking info, and the parcel stays In Progress
+		self.client.get_track_and_trace_info.return_value = track(
+			event("XYZ", "2026-11-04 08:00:00", "Uszkodzone opakowanie, przesyłka w drodze")
+		)
+		shipment = make_shipment(service_provider="DHL24", shipment_id="90000000001")
+		tracking = DHL24Provider().get_tracking_data(shipment)
+		self.assertEqual(
+			(tracking["tracking_status"], tracking["tracking_status_info"]),
+			("In Progress", "Uszkodzone opakowanie, przesyłka w drodze"),
+		)
 
 	def test_received_is_delivered_whatever_the_code(self):
-		self.assertEqual(get_tracking_status("LK", "", "Anna Kowalska"), "Delivered")
+		self.assertEqual(get_tracking_status("LK", "Anna Kowalska"), "Delivered")
 
 	def test_tracking_of_a_returned_shipment(self):
 		self.client.get_track_and_trace_info.return_value = track(
@@ -484,55 +490,88 @@ class TestLiveSwitch(DHL24TestCase):
 		# No booking started
 		self.assertIsNone(frappe.db.get_value("Shipment", shipment.name, ATTEMPT_FIELD))
 
-	def test_the_daily_update_skips_quietly_and_logs_once(self):
+	def test_the_daily_update_skips_quietly_and_warns_once(self):
 		shipments = [make_shipment(service_provider="DHL24", shipment_id=str(n)) for n in (1, 2)]
-		frappe.flags.dhl24_offline_logged = False
-		self.addCleanup(setattr, frappe.flags, "dhl24_offline_logged", False)
+		frappe.flags.pop("dhl24_offline_skipped", None)
+		self.addCleanup(frappe.flags.pop, "dhl24_offline_skipped", None)
+		# A logger of a site that logs errors only, as production does
+		logger = logging.getLogger("_test_polish_shipping")
+		logger.setLevel(logging.ERROR)
+		logger.propagate = False
+		records = []
+		handler = logging.Handler()
+		handler.emit = records.append
+		logger.addHandler(handler)
+		self.addCleanup(logger.removeHandler, handler)
 
-		with patch.object(frappe, "logger") as logger:
+		with patch.object(frappe, "logger", return_value=logger):
 			for shipment in shipments:
 				self.assertIsNone(DHL24Provider().get_tracking_data(shipment))
 
 		self.client.get_track_and_trace_info.assert_not_called()
-		logger.return_value.info.assert_called_once()
+		self.assertEqual(
+			[(record.levelname, "integrations_live" in record.getMessage()) for record in records],
+			[("WARNING", True)],
+		)
 
 
 class TestGiftRecipient(DHL24TestCase):
-	"""An order shipped to someone else than its buyer goes to them: woocommerce_conduit's recipient Contact"""
+	"""
+	An order shipped to someone else than its buyer goes to them: the Contact woocommerce_conduit links to its Sales
+	Order and Delivery Note
+	"""
 
 	def setUp(self):
 		super().setUp()
-		self.has_field = frappe.get_meta("Contact").has_field(RECIPIENT_FIELD)
-		self.flagged = []
-		if not self.has_field:
+		self.field = receiver.RECIPIENT_FIELD
+		if not (
+			receiver.has_recipient_field("Delivery Note") and receiver.has_recipient_field("Sales Order")
+		):
 			# A site without woocommerce_conduit (CI's) has no such column, which a test can't add without a
-			# commit: the Contacts the test flags stand for those the query would find
-			patcher = patch.object(receiver, "find_recipients", side_effect=self.find_flagged)
+			# commit: ERPNext's own Link to a Contact on both stands for it
+			self.field = "contact_person"
+			patcher = patch.object(receiver, "RECIPIENT_FIELD", self.field)
 			patcher.start()
 			self.addCleanup(patcher.stop)
+		self.count = 0
 
-	def find_flagged(self, address, customer):
-		at_address = frappe.get_all(
-			"Contact", filters={"address": address}, pluck="name", order_by="creation desc"
-		)
-		return [name for name in at_address if name in self.flagged]
-
-	def make_recipient(self, address: str, phone: str | None = "+48 500 600 700", flag: int = 1) -> str:
+	def make_recipient(self, phone: str | None = "+48 500 600 700") -> str:
 		contact = frappe.get_doc(
 			{
 				"doctype": "Contact",
 				"first_name": "Zofia",
 				"last_name": "_Test Obdarowana",
-				"address": address,
 				"phone_nos": [{"phone": phone, "is_primary_phone": 1}] if phone else [],
 			}
 		)
-		if self.has_field:
-			contact.set(RECIPIENT_FIELD, flag)
-		name = contact.insert().name
-		if flag:
-			self.flagged.append(name)
-		return name
+		return contact.insert().name
+
+	def make_delivery_note(self, recipient: str | None = None, order_recipient: str | None = None) -> str:
+		"""A Delivery Note naming `recipient`, of a Sales Order naming `order_recipient`"""
+		self.count += 1
+		sales_order = frappe.new_doc("Sales Order")
+		sales_order.name = f"_Test-DHL24-SO-{self.count}"
+		sales_order.set(self.field, order_recipient)
+		sales_order.db_insert()
+		delivery_note = frappe.new_doc("Delivery Note")
+		delivery_note.name = f"_Test-DHL24-DN-{self.count}"
+		delivery_note.set(self.field, recipient)
+		delivery_note.db_insert()
+		item = frappe.new_doc("Delivery Note Item")
+		item.update(
+			{
+				"name": f"_Test-DHL24-DNI-{self.count}",
+				"parent": delivery_note.name,
+				"parenttype": "Delivery Note",
+				"parentfield": "items",
+				"against_sales_order": sales_order.name,
+			}
+		)
+		item.db_insert()
+		return delivery_note.name
+
+	def make_shipment(self, *delivery_notes):
+		return make_shipment(shipment_delivery_note=[{"delivery_note": name} for name in delivery_notes])
 
 	def book(self, shipment) -> dict:
 		DHL24Provider().create_shipment(make_context(shipment), {"service_id": "AH"})
@@ -540,35 +579,55 @@ class TestGiftRecipient(DHL24TestCase):
 		return sent["receiver"]
 
 	def test_the_label_names_the_recipient_with_their_phone_and_the_buyers_email(self):
-		shipment = make_shipment()
-		self.make_recipient(shipment.delivery_address_name)
+		shipment = self.make_shipment(self.make_delivery_note(self.make_recipient()))
 
-		receiver = self.book(shipment)
+		sent = self.book(shipment)
 
-		self.assertEqual(receiver["name"], "Zofia _Test Obdarowana")
-		self.assertEqual(receiver["contactPerson"], "Zofia _Test Obdarowana")
-		self.assertEqual(receiver["contactPhone"], "500600700")
+		self.assertEqual(sent["name"], "Zofia _Test Obdarowana")
+		self.assertEqual(sent["contactPerson"], "Zofia _Test Obdarowana")
+		self.assertEqual(sent["contactPhone"], "500600700")
 		# The buyer's, the Shipment's delivery Contact
-		self.assertEqual(receiver["contactEmail"], "anna@example.com")
+		self.assertEqual(sent["contactEmail"], "anna@example.com")
 
-	def test_a_recipient_without_a_phone_gets_the_buyers(self):
-		shipment = make_shipment()
-		self.make_recipient(shipment.delivery_address_name, phone=None)
+	def test_a_delivery_note_from_before_the_field_is_read_through_its_sales_order(self):
+		shipment = self.make_shipment(self.make_delivery_note(order_recipient=self.make_recipient()))
+		self.assertEqual(self.book(shipment)["contactPerson"], "Zofia _Test Obdarowana")
 
-		receiver = self.book(shipment)
+	def test_the_buyers_phone_for_a_recipient_without_one_dhl24_takes(self):
+		for phone in (None, "+49 30 1234567", "12345"):
+			with self.subTest(phone=phone):
+				self.client.reset_mock()
+				shipment = self.make_shipment(self.make_delivery_note(self.make_recipient(phone)))
 
-		self.assertEqual(receiver["contactPerson"], "Zofia _Test Obdarowana")
-		self.assertEqual(receiver["contactPhone"], "600100200")
+				sent = self.book(shipment)
 
-	def test_a_recipient_at_another_address_or_not_flagged_doesnt_count(self):
-		shipment = make_shipment()
-		self.make_recipient(make_contact_address())
-		self.make_recipient(shipment.delivery_address_name, flag=0)
+				self.assertEqual(sent["contactPerson"], "Zofia _Test Obdarowana")
+				self.assertEqual(sent["contactPhone"], "600100200")
 
-		receiver = self.book(shipment)
+	def test_orders_that_name_no_recipient_go_to_the_buyer(self):
+		for shipment in (self.make_shipment(self.make_delivery_note()), make_shipment()):
+			with self.subTest(shipment=shipment.name):
+				sent = self.book(shipment)
+				self.assertEqual(sent["name"], "_Test DHL24 Delivery")
+				self.assertEqual(sent["contactPerson"], "Anna _Test Kowalska")
 
-		self.assertEqual(receiver["name"], "_Test DHL24 Delivery")
-		self.assertEqual(receiver["contactPerson"], "Anna _Test Kowalska")
+	def test_delivery_notes_for_different_people_arent_booked(self):
+		recipient = self.make_recipient()
+		cases = {
+			"two recipients": (
+				self.make_delivery_note(recipient),
+				self.make_delivery_note(self.make_recipient()),
+			),
+			"a recipient and the buyer": (self.make_delivery_note(recipient), self.make_delivery_note()),
+		}
+		for case, delivery_notes in cases.items():
+			with self.subTest(case=case):
+				shipment = self.make_shipment(*delivery_notes)
+				self.assertRaises(receiver.RecipientConflictError, self.book, shipment)
+				self.assertIn("different people", get_receiver_preview(shipment.name)["error"])
+		# The same recipient on two is one
+		shipment = self.make_shipment(self.make_delivery_note(recipient), self.make_delivery_note(recipient))
+		self.assertEqual(self.book(shipment)["contactPerson"], "Zofia _Test Obdarowana")
 
 	def test_the_shipment_form_shows_what_is_sent(self):
 		shipment = make_shipment()
@@ -578,18 +637,23 @@ class TestGiftRecipient(DHL24TestCase):
 				"name": "_Test DHL24 Delivery",
 				"person": "Anna _Test Kowalska",
 				"phone": "+48 600 100 200",
+				"phone_from": None,
+				"recipient_phone": None,
 				"email": "anna@example.com",
 				"recipient": None,
 			},
 		)
 
-		recipient = self.make_recipient(shipment.delivery_address_name, phone=None)
+		recipient = self.make_recipient("+49 30 1234567")
+		shipment = self.make_shipment(self.make_delivery_note(recipient))
 		self.assertEqual(
 			get_receiver_preview(shipment.name),
 			{
 				"name": "Zofia _Test Obdarowana",
 				"person": "Zofia _Test Obdarowana",
 				"phone": "+48 600 100 200",
+				"phone_from": "buyer",
+				"recipient_phone": "+49 30 1234567",
 				"email": "anna@example.com",
 				"recipient": recipient,
 			},
@@ -597,9 +661,3 @@ class TestGiftRecipient(DHL24TestCase):
 
 		shipment.db_set("shipment_id", "90000000001")
 		self.assertIsNone(get_receiver_preview(shipment.name))
-
-
-def make_contact_address() -> str:
-	from polish_shipping.dhl24.tests.utils import make_address
-
-	return make_address("_Test DHL24 Elsewhere", "Prosta 1")

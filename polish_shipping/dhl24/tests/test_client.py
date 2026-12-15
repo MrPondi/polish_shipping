@@ -4,6 +4,8 @@ WSDL. zeep refuses an element the WSDL doesn't have, so the requests of `request
 """
 
 import base64
+import shutil
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -427,14 +429,28 @@ class TestDHL24Production(UnitTestCase):
 class TestLiveSwitch(UnitTestCase):
 	"""A site calls DHL24 only when its site config says integrations_live: a copy of a site never does"""
 
-	def test_off_unless_set(self):
-		with patch.dict(frappe.conf, clear=False):
-			frappe.conf.pop("integrations_live", None)
+	def site_config(self, text: str | None):
+		"""The site's own site_config.json holding `text` (None: no such file), read through the real reader"""
+		folder = Path(tempfile.mkdtemp())
+		self.addCleanup(shutil.rmtree, folder)
+		if text is not None:
+			(folder / "site_config.json").write_text(text)
+		return patch.object(frappe, "get_site_path", side_effect=lambda *parts: str(folder.joinpath(*parts)))
+
+	def test_on_only_for_its_values(self):
+		on = ("1", "true", '"1"', '"true"', '"TRUE"', '"yes"', '" On "')
+		off = ("0", "false", '"0"', '"no"', '"off"', '"enabled"', '""', "null", "2", "[]")
+		for value, expected in [(value, True) for value in on] + [(value, False) for value in off]:
+			with self.subTest(value=value), self.site_config(f'{{"integrations_live": {value}}}'):
+				self.assertEqual(dhl24_client.is_live(), expected)
+
+	def test_off_unless_the_sites_own_config_says_so(self):
+		for text in (None, "{}", "not json", "[1]"):
+			with self.subTest(text=text), self.site_config(text):
+				self.assertFalse(dhl24_client.is_live())
+		# What frappe.conf merges in from common_site_config.json doesn't count
+		with self.site_config("{}"), patch.dict(frappe.conf, {"integrations_live": 1}):
 			self.assertFalse(dhl24_client.is_live())
-		with live_switch(False):
-			self.assertFalse(dhl24_client.is_live())
-		with live_switch():
-			self.assertTrue(dhl24_client.is_live())
 
 	def test_no_client_and_no_request_when_off(self):
 		with patch.dict(dhl24_client._soap_clients, clear=True), live_switch(False):

@@ -9,6 +9,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, today
 from pypdf import PdfWriter
 
+from polish_shipping.dhl24 import client as dhl24_client
 from polish_shipping.dhl24.client import LIVE_SWITCH, DHL24Client
 from polish_shipping.dhl24.provider import DHL24Provider
 from polish_shipping.install import make_parcel_service
@@ -38,8 +39,8 @@ def set_settings(**values):
 
 
 def live_switch(on: bool = True):
-	"""The site config's integrations_live, on or off for a test (patch.dict, which restores it)"""
-	return patch.dict(frappe.conf, {LIVE_SWITCH: 1 if on else 0})
+	"""The site's own config with integrations_live on or off, for a test: a patcher, which restores it"""
+	return patch.object(dhl24_client, "get_own_site_config", return_value={LIVE_SWITCH: 1 if on else 0})
 
 
 def clear_settings_cache():

@@ -5,6 +5,27 @@ from polish_shipping.dhl24.client import is_live
 from polish_shipping.dhl24.provider import DHL24_ERRORS, get_dhl24_provider
 
 
+class ShipmentCourierLock:
+	"""
+	Shipment, as extended by this app (hooks.py, extend_doctype_class): a cancel first locks the Shipments that share
+	its courier booking, so that two of them cancelled at once are cancelled one after the other, and the second
+	finds the first cancelled. Frappe locks the Shipment's own row before any hook runs, so the lock is taken here,
+	before that: two cancels that each held their own row and waited for the other's would deadlock.
+	"""
+
+	def _cancel(self):
+		lock_courier_shipments(self.name)
+		return super()._cancel()
+
+
+def lock_courier_shipments(name: str):
+	"""Lock the Shipments of a Shipment's courier booking, by name, which every cancel of them does first"""
+	if booking := frappe.db.get_value("Shipment", name, "courier_booking"):
+		frappe.db.get_values(
+			"Shipment", {"courier_booking": booking}, "name", order_by="name asc", for_update=True
+		)
+
+
 def delete_cancelled_shipment(doc, method=None):
 	"""
 	Delete the DHL24 shipment of a cancelled Shipment. It never throws: a parcel on its way can't be deleted,
@@ -13,28 +34,33 @@ def delete_cancelled_shipment(doc, method=None):
 	A courier is booked for all the parcels of a day at an address, and DHL24 deletes no shipment a courier is
 	booked for. So while other booked Shipments keep the Shipment's courier, the courier and the DHL24 shipment
 	stay; the cancel of the last of them cancels the courier, then deletes its shipment and those of the
-	Shipments cancelled before it. What DHL24 keeps, or isn't asked to delete, is commented on the Shipment with
-	its number, and what DHL24 refused is logged too, so that no waybill is forgotten in DHL24.
+	Shipments cancelled before it. What DHL24 keeps, or isn't asked to delete, is commented on each Shipment it
+	belongs to with its number, and what DHL24 refused is logged too, so that no waybill is forgotten in DHL24.
 	"""
 	if not doc.shipment_id or not (provider := get_dhl24_provider(doc.service_provider)):
 		return
 
-	if not is_live():
-		report_offline(doc)
-		return
-
 	booking = doc.get("courier_booking")
-	if booking and (others := get_others_on_courier(doc)):
-		keep_courier(doc, booking, others)
+	on_courier = get_courier_shipments(doc) if booking else []
+	if others := [row.name for row in on_courier if row.docstatus == 1 and row.shipment_id]:
+		if is_live():
+			keep_courier(doc, booking, others)
+		else:
+			report_offline(doc, [doc], booking)
 		return
 
-	cancelled = [doc]
+	# The last on its courier: its DHL24 shipment goes with those the Shipments cancelled before it left
+	cancelled = [doc] + [
+		frappe.get_doc("Shipment", row.name) for row in on_courier if row.docstatus == 2 and row.shipment_id
+	]
+	if not is_live():
+		report_offline(doc, cancelled, booking)
+		return
+
 	try:
 		client = provider.get_client()
-		if booking:
-			if not cancel_courier_booking(client, doc):
-				return
-			cancelled += get_cancelled_on_courier(doc)
+		if booking and not cancel_courier_booking(client, doc, cancelled):
+			return
 		delete_shipments(client, cancelled)
 	except DHL24_ERRORS as e:
 		for shipment in cancelled:
@@ -55,38 +81,19 @@ def delete_cancelled_shipment(doc, method=None):
 			)
 
 
-def get_others_on_courier(doc) -> list[str]:
-	"""The other Shipments booked with DHL24 that the Shipment's courier still comes for"""
-	return frappe.get_all(
-		"Shipment",
-		filters={
-			"courier_booking": doc.courier_booking,
-			"docstatus": 1,
-			"shipment_id": ["is", "set"],
-			"name": ["!=", doc.name],
-		},
-		pluck="name",
-		order_by="name",
-	)
-
-
-def get_cancelled_on_courier(doc) -> list:
+def get_courier_shipments(doc) -> list[frappe._dict]:
 	"""
-	The Shipments cancelled before this one whose DHL24 shipments stayed, as the courier was kept for others: their
-	courier is the Shipment's, which isn't cancelled until the last of them is
+	The other Shipments of the Shipment's courier booking, booked or cancelled. Read with a lock, which reads
+	what other cancels committed since this one started (ShipmentCourierLock made them wait for each other).
 	"""
-	names = frappe.get_all(
+	return frappe.db.get_values(
 		"Shipment",
-		filters={
-			"courier_booking": doc.courier_booking,
-			"docstatus": 2,
-			"shipment_id": ["is", "set"],
-			"name": ["!=", doc.name],
-		},
-		pluck="name",
-		order_by="name",
+		{"courier_booking": doc.courier_booking, "name": ["!=", doc.name]},
+		["name", "docstatus", "shipment_id"],
+		as_dict=True,
+		order_by="name asc",
+		for_update=True,
 	)
-	return [frappe.get_doc("Shipment", name) for name in names]
 
 
 def keep_courier(doc, booking: str, others: list[str]):
@@ -98,20 +105,25 @@ def keep_courier(doc, booking: str, others: list[str]):
 	frappe.msgprint(message, title=_("DHL24 Courier Kept"), indicator="orange")
 
 
-def cancel_courier_booking(client, doc) -> bool:
-	"""Cancel the courier booked for the Shipment, the last of its Shipments, and say whether it is cancelled"""
+def cancel_courier_booking(client, doc, cancelled: list) -> bool:
+	"""
+	Cancel the courier booked for the Shipment, the last of its Shipments, and say whether it is cancelled. When
+	DHL24 keeps it, each of the `cancelled` Shipments whose DHL24 shipment waited for it is told.
+	"""
 	booking = doc.courier_booking
 	failed = [result for result in client.cancel_courier_booking(booking.split(", ")) if not result.result]
-	if failed:
-		reasons = ", ".join(result.error for result in failed if result.error) or _("no reason given")
+	if not failed:
+		return True
+
+	reasons = ", ".join(result.error for result in failed if result.error) or _("no reason given")
+	for shipment in cancelled:
 		report_refused(
-			doc,
+			shipment,
 			_(
-				"DHL24 kept courier booking {0}: {1}. DHL24 shipment {2} isn't deleted with it: cancel the courier in DHL24, then delete the shipment."
-			).format(booking, reasons, doc.shipment_id),
+				"DHL24 kept courier booking {0}: {1}, when Shipment {2}, the last on it, was cancelled. DHL24 shipment {3} isn't deleted: cancel the courier in DHL24, then delete the shipment."
+			).format(booking, reasons, doc.name, shipment.shipment_id),
 		)
-		return False
-	return True
+	return False
 
 
 def delete_shipments(client, docs: list):
@@ -154,20 +166,24 @@ def report_refused(doc, message: str, with_traceback: bool = False):
 	alert(message)
 
 
-def report_offline(doc):
-	"""The site doesn't call DHL24: the Shipment is cancelled, and says what DHL24 still has"""
-	booking = doc.get("courier_booking")
-	message = (
-		_(
-			"DHL24 wasn't told of the cancel, as this site doesn't call DHL24: shipment {0} and courier booking {1} are still in DHL24."
-		).format(doc.shipment_id, booking)
-		if booking
-		else _(
-			"DHL24 wasn't told of the cancel, as this site doesn't call DHL24: shipment {0} is still in DHL24."
-		).format(doc.shipment_id)
-	)
-	doc.add_comment("Comment", message)
-	frappe.msgprint(message, title=_("DHL24"), indicator="orange")
+def report_offline(doc, cancelled: list, booking: str | None):
+	"""
+	The site doesn't call DHL24: the Shipment is cancelled here only, and it and the `cancelled` Shipments whose
+	DHL24 shipments waited for it to cancel their courier say what DHL24 still has
+	"""
+	for shipment in cancelled:
+		message = (
+			_(
+				"Shipment {0} was cancelled on a site that doesn't call DHL24 (integrations_live is off), so DHL24 wasn't told: shipment {1} and courier booking {2} are still in DHL24."
+			).format(doc.name, shipment.shipment_id, booking)
+			if booking
+			else _(
+				"Shipment {0} was cancelled on a site that doesn't call DHL24 (integrations_live is off), so DHL24 wasn't told: shipment {1} is still in DHL24."
+			).format(doc.name, shipment.shipment_id)
+		)
+		shipment.add_comment("Comment", message)
+		if shipment is doc:
+			frappe.msgprint(message, title=_("DHL24"), indicator="orange")
 
 
 def alert(message: str):
