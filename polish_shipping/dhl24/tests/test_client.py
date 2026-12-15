@@ -268,6 +268,33 @@ class TestDHL24Client(UnitTestCase):
 			[("2026-11-01", "0"), ("2026-11-01", str(MY_SHIPMENTS_PAGE))],
 		)
 
+	def test_my_shipments_come_once_whatever_the_pages_repeat(self):
+		def shipments(first: int, count: int) -> str:
+			return "".join(
+				f"<item><shipmentId>{number}</shipmentId><orderStatus>Nowa</orderStatus></item>"
+				for number in range(first, first + count)
+			)
+
+		# A shipment created as they are fetched moves the others on by one; and a page that brings nothing
+		# new ends it, should DHL24 not take the offset
+		client = self.make_client(
+			getMyShipments=[
+				answer("getMyShipments", shipments(1, MY_SHIPMENTS_PAGE)),
+				answer("getMyShipments", shipments(MY_SHIPMENTS_PAGE, MY_SHIPMENTS_PAGE)),
+				answer("getMyShipments", shipments(1, MY_SHIPMENTS_PAGE)),
+			]
+		)
+
+		listed = client.get_my_shipments("2026-11-01", "2026-11-03")
+
+		self.assertEqual(
+			[item.shipmentId for item in listed], [str(n) for n in range(1, 2 * MY_SHIPMENTS_PAGE)]
+		)
+		self.assertEqual(
+			[text(body, "offset") for _op, body in self.transport.requests],
+			["0", str(MY_SHIPMENTS_PAGE), str(2 * MY_SHIPMENTS_PAGE)],
+		)
+
 	def test_labels_data_three_at_a_time(self):
 		def data(shipment_id: str) -> str:
 			return (

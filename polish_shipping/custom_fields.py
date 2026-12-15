@@ -18,5 +18,21 @@ def get_custom_fields():
 				# Removed with the app
 				"module": "Polish Shipping",
 			},
+			{
+				"fieldname": "dhl24_booking_attempt",
+				"label": _("DHL24 Booking Attempt"),
+				"fieldtype": "Data",
+				"description": _(
+					"When a booking with DHL24 started, saved before DHL24 is asked to create the shipment. A Shipment that has it and isn't booked may have a DHL24 shipment all the same, which the next Book looks for."
+				),
+				"read_only": 1,
+				"hidden": 1,
+				"print_hide": 1,
+				"allow_on_submit": 1,
+				"no_copy": 1,
+				"translatable": 0,
+				"insert_after": "courier_booking",
+				"module": "Polish Shipping",
+			},
 		]
 	}

@@ -167,3 +167,8 @@ class DHL24TestCase(IntegrationTestCase):
 		patcher = patch.object(DHL24Provider, "get_client", return_value=self.client)
 		patcher.start()
 		self.addCleanup(patcher.stop)
+		# A booking commits that it started before asking DHL24 (provider.start_attempt), which would end the
+		# test's transaction
+		patcher = patch.object(frappe.local.db, "commit")
+		self.commit = patcher.start()
+		self.addCleanup(patcher.stop)

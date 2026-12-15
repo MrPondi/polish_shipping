@@ -3,19 +3,29 @@ Booking Shipments with DHL24 in batches from the DHL24 Shipment list, as an oper
 site, and printing their labels and DHL24's protocol of the day in one PDF each
 """
 
+from contextlib import suppress
 from io import BytesIO
 
 import frappe
 from erpnext_shipping.erpnext_shipping.providers import ShipmentContext
 from erpnext_shipping.erpnext_shipping.shipping import update_delivery_note, update_tracking
 from frappe import _
-from frappe.utils import add_days, cint, getdate, strip_html, today
+from frappe.utils import add_days, cint, flt, getdate, strip_html, today
 from frappe.utils.data import get_link_to_form
 from pypdf import PdfWriter
 
+from polish_shipping.dhl24.client import DHL24Error, get_items
 from polish_shipping.dhl24.courier import book_courier_for, check_pickup_date, check_pickup_time
-from polish_shipping.dhl24.provider import DHL24_ERRORS, PROVIDER, get_booking, get_dhl24_provider
-from polish_shipping.dhl24.request import PRODUCTS
+from polish_shipping.dhl24.provider import (
+	ATTEMPT_FIELD,
+	DHL24_ERRORS,
+	PROVIDER,
+	booking_reference,
+	get_booking,
+	get_dhl24_provider,
+	has_pallets,
+)
+from polish_shipping.dhl24.request import PRODUCTS, pieces
 from polish_shipping.utils.address import postcode_digits
 
 # The realtime event the booking job ends with, which the DHL24 Shipment list waits for
@@ -23,6 +33,14 @@ BOOKING_DONE = "dhl24_booking_done"
 
 # getMyShipments lists the shipments created in at most 90 days
 LOOKUP_DAYS = 90
+
+# What getLabelsData answers for a shipment DHL24 doesn't have, deleted say
+NO_SUCH_SHIPMENT = "Brak przesyłki"
+
+# Words of getMyShipments' orderStatus that say a shipment is deleted or cancelled. DHL24 documents it as whether
+# a courier is booked for the shipment: "Nowa" or "Zamówiony kurier" as seen in its sandbox, where a deleted
+# shipment isn't listed at all.
+DELETED_STATUSES = ("usunię", "usunie", "anulowana")
 
 
 @frappe.whitelist()
@@ -93,7 +111,7 @@ def book_shipments(shipments: list[str], product: str, pickup_date: str, courier
 		"pickup_date": pickup_date,
 	}
 	steps = len(shipments) + 1
-	earlier = EarlierBookings(shipments)
+	earlier = EarlierBookings()
 
 	for step, name in enumerate(shipments, start=1):
 		frappe.publish_progress(
@@ -111,7 +129,17 @@ def book_shipments(shipments: list[str], product: str, pickup_date: str, courier
 		frappe.publish_progress(
 			len(shipments) * 100 / steps, title=_("DHL24"), description=_("Booking the courier")
 		)
-		for docs in get_courier_groups(summary["labels"]):
+		groups, other_days = get_courier_groups(summary["labels"], pickup_date)
+		for doc in other_days:
+			summary["warnings"].append(
+				{
+					"shipment": doc.name,
+					"message": _(
+						"No courier was booked for it with the others: DHL24 has it sent on {0}, not on {1}. Book its courier for {0} with Book Courier."
+					).format(doc.pickup_date, pickup_date),
+				}
+			)
+		for docs in groups:
 			names = [doc.name for doc in docs]
 			try:
 				booking = book_courier_for(
@@ -138,10 +166,11 @@ def book_shipment(
 ) -> bool:
 	"""
 	Book a Shipment with a DHL24 product, to be sent on a day. Returns False when it was booked with DHL24
-	already, and throws when it can't be booked. A DHL24 shipment an earlier booking of it left behind
-	(`earlier`) is taken instead of booking another. What the user should know of a booking that went through
-	is added to `warnings`.
+	already, and throws when it can't be booked. When an earlier booking of it stopped before saving DHL24's
+	answer, the DHL24 shipment it left is looked for (`earlier`), and taken instead of booking another. What the
+	user should know of a booking that went through is added to `warnings`.
 	"""
+	# Locked until DHL24's answer is saved: another booking of it waits, and then finds it booked
 	doc = frappe.get_doc("Shipment", name, for_update=True)
 	if doc.docstatus != 1:
 		frappe.throw(_("It isn't submitted."))
@@ -152,15 +181,26 @@ def book_shipment(
 
 	provider = get_dhl24_provider(PROVIDER)
 	args = {**get_shipment_args(doc), "pickup_date": pickup_date}
+	attempt = doc.get(ATTEMPT_FIELD)
 
 	def make_context():
-		# Each call gets a context of its own, as a provider may change it
-		return ShipmentContext(**args, shipment=name)
+		# Each call gets a context of its own, as a provider may change it. The attempt an earlier booking left
+		# is looked for below, before any booking.
+		context = ShipmentContext(**args, shipment=name)
+		context.checked_attempt = attempt
+		return context
 
 	notes = []
-	found = earlier.get(name) if earlier else None
+	found = None
+	if attempt:
+		# Looked for now that the Shipment is locked: what another booking of it left is at DHL24 by now
+		found, notes = (earlier or EarlierBookings()).get(doc)
+
 	if found:
-		booking, pickup_date, notes = adopt_earlier_booking(provider, make_context(), found, pickup_date)
+		booking, pickup_date, adopted_notes = adopt_earlier_booking(
+			provider, make_context(), found, pickup_date
+		)
+		notes += adopted_notes
 	else:
 		rate = provider.get_rate(make_context(), product)
 		booking = provider.create_shipment(make_context(), rate)
@@ -178,12 +218,14 @@ def book_shipment(
 			"status": "Booked",
 			# The day DHL24 has the shipment sent on
 			"pickup_date": pickup_date,
+			ATTEMPT_FIELD: None,
 		}
 	)
 	for note in notes:
 		doc.add_comment("Info", note)
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
+	# The Shipment is booked whatever fails from here on, and is told as booked
 	if problem := update_delivery_notes(doc, booking):
 		notes.append(problem)
 	if warnings is not None:
@@ -191,10 +233,11 @@ def book_shipment(
 
 	try:
 		update_tracking(name)
-		frappe.db.commit()
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 	except Exception:
-		frappe.db.rollback()
-		frappe.log_error(title=f"Tracking of Shipment {name} couldn't be updated")
+		with suppress(Exception):
+			frappe.db.rollback()
+			frappe.log_error(title=f"Tracking of Shipment {name} couldn't be updated")
 	return True
 
 
@@ -205,7 +248,6 @@ def adopt_earlier_booking(provider, context, found, pickup_date: str) -> tuple[d
 	"""
 	product = found.service.product if found.service and found.service.product else None
 	shipment_date = found.shipmentTime.shipmentDate if found.shipmentTime else None
-	rate = provider.get_rate(context, product) if product in PRODUCTS else {}
 	notes = [
 		_(
 			"DHL24 had this Shipment booked already, as {0}, by an earlier booking that failed before saving it. That shipment is kept instead of booking another."
@@ -217,7 +259,19 @@ def adopt_earlier_booking(provider, context, found, pickup_date: str) -> tuple[d
 				found.shipmentId, shipment_date, pickup_date
 			)
 		)
-	booking = get_booking(str(found.shipmentId), product, rate.get("total_price"))
+
+	# Its price is only for the record: one DHL24 can't give now doesn't stop the shipment being kept
+	total_price = None
+	if product in PRODUCTS:
+		try:
+			total_price = provider.get_rate(context, product).get("total_price")
+		except frappe.ValidationError as e:
+			frappe.clear_last_message()
+			notes.append(
+				_("Its price is left empty, as DHL24 couldn't give it: {0}").format(strip_html(str(e)))
+			)
+
+	booking = get_booking(str(found.shipmentId), product, total_price)
 	return booking, str(shipment_date or pickup_date), notes
 
 
@@ -235,6 +289,13 @@ def update_delivery_notes(doc, booking: dict) -> str | None:
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		return None
 	except Exception:
+		return report_delivery_notes_failure(doc, booking, delivery_notes)
+
+
+def report_delivery_notes_failure(doc, booking: dict, delivery_notes: list[str]) -> str:
+	"""Log why a booked Shipment's Delivery Notes weren't updated (in the except that caught it), and comment it"""
+	delivery_notes = ", ".join(sorted(set(delivery_notes)))
+	try:
 		frappe.db.rollback()
 		log = frappe.log_error(
 			title=f"Delivery Notes of Shipment {doc.name} weren't updated after booking with DHL24",
@@ -243,60 +304,112 @@ def update_delivery_notes(doc, booking: dict) -> str | None:
 		)
 		message = _(
 			"Booked with DHL24 as {0}, but Delivery Notes {1} weren't given its parcel service: see Error Log {2}."
-		).format(booking["shipment_id"], ", ".join(sorted(set(delivery_notes))), log.name)
+		).format(booking["shipment_id"], delivery_notes, log.name)
 		doc.add_comment("Comment", message)
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit
-		return message
+	except Exception:
+		# The database may be gone: the user is still told, by the summary
+		message = _(
+			"Booked with DHL24 as {0}, but Delivery Notes {1} weren't given its parcel service, and the error couldn't be logged."
+		).format(booking["shipment_id"], delivery_notes)
+	return message
 
 
 class EarlierBookings:
 	"""
 	The DHL24 shipments that earlier bookings of Shipments left behind: DHL24 created them, and the booking
-	failed before their numbers were saved (the worker stopped, say). DHL24 is asked once, for all the
-	Shipments of a batch, when the first of them is about to be booked.
+	stopped before their numbers were saved (the worker stopped, say). They are looked for only for a Shipment
+	whose booking attempt was saved and that isn't booked, each time anew, once the Shipment is locked: a
+	booking of it that another job made until then is at DHL24 by then. What getLabelsData said of a shipment is
+	kept for the batch, as its reference and parcels don't change.
 	"""
 
-	def __init__(self, shipments: list[str]):
-		self.shipments = shipments
-		self.found: dict | None = None
-		self.error: str | None = None
+	def __init__(self):
+		self.client = None
+		self.labels_data: dict[str, object | None] = {}
 
-	def get(self, name: str):
-		"""The DHL24 shipment (getLabelsData's item) an earlier booking of a Shipment left, if any"""
-		if self.found is None and self.error is None:
-			try:
-				self.found = find_earlier_bookings(self.shipments)
-			except DHL24_ERRORS as e:
-				self.error = e.message
-		if self.error:
+	def get(self, doc) -> tuple[object | None, list[str]]:
+		"""
+		The DHL24 shipment (getLabelsData's item) an earlier booking of a Shipment left, if any, and what the user
+		is told of others that carry its reference. Throws when DHL24 can't say, or has more than one.
+		"""
+		try:
+			found, others = find_earlier_bookings(doc, self)
+		except DHL24_ERRORS as e:
 			frappe.throw(
-				_("DHL24 couldn't say whether an earlier booking left it booked: {0}").format(self.error),
+				_("DHL24 couldn't say whether an earlier booking left it booked: {0}").format(e.message),
 				title=_("DHL24"),
 			)
-		return self.found.get(name)
+
+		if len(found) > 1:
+			frappe.throw(
+				_(
+					"DHL24 has {0} shipments that earlier bookings made for it: {1}. None is kept: delete the ones not wanted in DHL24, then book it again."
+				).format(len(found), ", ".join(str(data.shipmentId) for data in found)),
+				title=_("DHL24"),
+			)
+
+		notes = [
+			_(
+				"DHL24 shipment {0} carries this Shipment's reference, but goes elsewhere or has other parcels, so it isn't taken as this Shipment's."
+			).format(data.shipmentId)
+			for data in others
+		]
+		return (found[0] if found else None), notes
+
+	def get_client(self):
+		if not self.client:
+			self.client = get_dhl24_provider(PROVIDER).get_client()
+		return self.client
+
+	def get_labels_data(self, shipment_ids: list[str]) -> list:
+		"""
+		getLabelsData of the shipments, leaving out those DHL24 doesn't have. A fault on one, besides that it
+		doesn't exist, raises, naming it.
+		"""
+		missing = [shipment_id for shipment_id in shipment_ids if shipment_id not in self.labels_data]
+		if missing:
+			try:
+				for data in self.get_client().get_labels_data(missing):
+					self.labels_data[str(data.shipmentId)] = data
+			except DHL24Error:
+				# DHL24 faults for all of a request when one of its shipments faults: each is asked alone
+				for shipment_id in missing:
+					self.labels_data[shipment_id] = self.get_one(shipment_id)
+			for shipment_id in missing:
+				self.labels_data.setdefault(shipment_id, None)
+		return [
+			self.labels_data[shipment_id] for shipment_id in shipment_ids if self.labels_data[shipment_id]
+		]
+
+	def get_one(self, shipment_id: str):
+		try:
+			data = self.get_client().get_labels_data([shipment_id])
+		except DHL24Error as e:
+			if NO_SUCH_SHIPMENT in e.message:
+				return None
+			raise DHL24Error(f"{shipment_id}: {e.message}") from None
+		return data[0] if data else None
 
 
-def find_earlier_bookings(names: list[str]) -> dict:
+def find_earlier_bookings(doc, earlier: EarlierBookings | None = None) -> tuple[list, list]:
 	"""
-	The DHL24 shipments of Shipments that aren't booked, by the Shipment they are for. A DHL24 shipment's
-	reference is the name of its Shipment, which getLabelsData gives, but getMyShipments, which lists them,
-	doesn't: getLabelsData is asked only of the shipments created since the oldest of these Shipments that no
-	Shipment has, and that go to one of their postcodes.
+	The DHL24 shipments made for a Shipment whose booking attempt was saved, and those that carry its reference
+	but go elsewhere or have other parcels. A DHL24 shipment's reference is the Shipment's (booking_reference),
+	which getLabelsData gives, but getMyShipments, which lists them, doesn't: getLabelsData is asked only of the
+	shipments created since the attempt that no Shipment has, and that go to the Shipment's postcode.
 	"""
-	to_book = frappe.get_all(
-		"Shipment",
-		filters={"name": ["in", names], "docstatus": 1, "shipment_id": ["is", "not set"]},
-		fields=["name", "creation", "delivery_address_name"],
-	)
-	if not to_book:
-		return {}
-
-	oldest = min(getdate(row.creation) for row in to_book)
-	created_from = max(oldest, getdate(add_days(today(), 1 - LOOKUP_DAYS)))
-	client = get_dhl24_provider(PROVIDER).get_client()
-	listed = [item for item in client.get_my_shipments(created_from.isoformat(), today()) if item.shipmentId]
+	earlier = earlier or EarlierBookings()
+	started = getdate(str(doc.get(ATTEMPT_FIELD))[:10])
+	# A day earlier, in case DHL24 dates them in another time zone
+	created_from = max(add_days(started, -1), getdate(add_days(today(), 1 - LOOKUP_DAYS)))
+	listed = [
+		item
+		for item in earlier.get_client().get_my_shipments(created_from.isoformat(), today())
+		if item.shipmentId and not is_deleted(item)
+	]
 	if not listed:
-		return {}
+		return [], []
 
 	known = set(
 		frappe.get_all(
@@ -305,34 +418,72 @@ def find_earlier_bookings(names: list[str]) -> dict:
 			pluck="shipment_id",
 		)
 	)
-	addresses = [row.delivery_address_name for row in to_book if row.delivery_address_name]
-	postcodes = {
-		postcode_digits(pincode, None)
-		for pincode in frappe.get_all("Address", filters={"name": ["in", addresses]}, pluck="pincode")
-	}
+	postcode = get_delivery_postcode(doc)
 
-	def may_be_for_one(item) -> bool:
-		postcode = item.receiver.postalCode if item.receiver else None
-		return not postcode or postcode_digits(postcode, None) in postcodes
+	def may_be_for_it(item) -> bool:
+		listed_postcode = item.receiver.postalCode if item.receiver else None
+		return not (listed_postcode and postcode) or postcode_digits(listed_postcode, None) == postcode
 
 	candidates = [
-		str(item.shipmentId) for item in listed if str(item.shipmentId) not in known and may_be_for_one(item)
+		str(item.shipmentId) for item in listed if str(item.shipmentId) not in known and may_be_for_it(item)
 	]
 	if not candidates:
-		return {}
+		return [], []
 
-	names = {row.name for row in to_book}
-	return {data.reference: data for data in client.get_labels_data(candidates) if data.reference in names}
+	reference = booking_reference(doc.name)
+	carrying = [data for data in earlier.get_labels_data(candidates) if data.reference == reference]
+	found = [data for data in carrying if is_for_shipment(data, doc, postcode)]
+	return found, [data for data in carrying if data not in found]
 
 
-def get_courier_groups(shipments: list[str]) -> list[list]:
-	"""The Shipments without a courier, by the address a courier would pick them up at"""
-	groups = {}
+def is_deleted(item) -> bool:
+	"""Whether getMyShipments says a shipment is deleted or cancelled"""
+	status = (item.orderStatus or "").lower()
+	return any(word in status for word in DELETED_STATUSES)
+
+
+def get_delivery_postcode(doc) -> str | None:
+	pincode = frappe.db.get_value("Address", doc.delivery_address_name, "pincode")
+	return postcode_digits(pincode, None) or None
+
+
+def is_for_shipment(data, doc, postcode: str | None) -> bool:
+	"""
+	Whether a DHL24 shipment (getLabelsData's item) goes where a Shipment does, with its parcels: as many
+	pieces, of the same weight in all. DHL24 lists a piece for each parcel a row of the Shipment counts.
+	"""
+	receiver_postcode = data.receiver.postalCode if data.receiver else None
+	if postcode and receiver_postcode and postcode_digits(receiver_postcode, None) != postcode:
+		return False
+
+	listed = get_items(data.pieceList)
+	if not listed:
+		return True
+	sent = pieces(get_shipment_args(doc)["parcels"], has_pallets(frappe._dict(doc=doc)))["item"]
+
+	def totals(items, get) -> tuple[int, float]:
+		count = sum(cint(get(item, "quantity")) or 1 for item in items)
+		weight = sum(flt(get(item, "weight")) * (cint(get(item, "quantity")) or 1) for item in items)
+		return count, flt(weight, 2)
+
+	return totals(listed, lambda item, key: getattr(item, key, None)) == totals(sent, dict.get)
+
+
+def get_courier_groups(shipments: list[str], pickup_date: str) -> tuple[list[list], list]:
+	"""
+	The Shipments without a courier, by the address a courier would pick them up at, and those that DHL24 has
+	sent on another day than the courier's, which can't come for them
+	"""
+	groups, other_days = {}, []
 	for name in shipments:
 		doc = frappe.get_doc("Shipment", name)
-		if not doc.courier_booking:
+		if doc.courier_booking:
+			continue
+		if doc.pickup_date and getdate(doc.pickup_date) != getdate(pickup_date):
+			other_days.append(doc)
+		else:
 			groups.setdefault(doc.pickup_address_name, []).append(doc)
-	return list(groups.values())
+	return list(groups.values()), other_days
 
 
 def get_shipment_args(doc) -> dict:
