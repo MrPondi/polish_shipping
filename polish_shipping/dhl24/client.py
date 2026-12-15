@@ -14,7 +14,6 @@ the bench, the copies among them.
 """
 
 import base64
-import json
 from itertools import batched
 from urllib.parse import urlparse
 
@@ -103,8 +102,7 @@ def get_own_site_config() -> dict:
 	can't be read is no config, so the switch is off.
 	"""
 	try:
-		with open(frappe.get_site_path("site_config.json")) as f:
-			config = json.load(f)
+		config = frappe.get_file_json(frappe.get_site_path("site_config.json"))
 	except (OSError, ValueError):
 		return {}
 	return config if isinstance(config, dict) else {}
