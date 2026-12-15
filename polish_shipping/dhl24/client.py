@@ -6,6 +6,9 @@ Frappe always calls DHL24's production, and nothing switches that: no setting, s
 is for live tests only (`polish_shipping/tests/live`, development/CLAUDE.md's "Live tests"): under a test the
 client takes the sandbox's WSDL, and its transport refuses any request, unless a live test makes it, and then
 to the sandbox only.
+
+A site calls DHL24 at all only when its site config says `integrations_live: 1`, so that a site restored or copied
+from another never books, deletes or tracks the other's shipments: a client can't be made without it (is_live).
 """
 
 import base64
@@ -32,6 +35,9 @@ BATCH_SIZE = 3
 # getMyShipments answers with at most 100 shipments, and takes an offset for the next ones
 MY_SHIPMENTS_PAGE = 100
 
+# The site config key, shared by the apps of this bench, without which a site calls no real service
+LIVE_SWITCH = "integrations_live"
+
 # What reaching DHL24 can fail with: no answer, an HTTP error, or an answer that isn't XML
 UNREACHABLE = (RequestException, TransportError, XMLSyntaxError)
 
@@ -54,6 +60,16 @@ class DHL24UnreachableError(Exception):
 		super().__init__(self.message)
 
 
+class DHL24OfflineError(Exception):
+	"""The site doesn't call DHL24, as its site config doesn't say `integrations_live`"""
+
+	def __init__(self):
+		self.message = _(
+			"This site doesn't call DHL24, as {0} isn't set in its site config: a copy of a site mustn't book, cancel or track the shipments of the site it was copied from. Set it with: bench --site {1} set-config {0} 1"
+		).format(LIVE_SWITCH, frappe.local.site)
+		super().__init__(self.message)
+
+
 class DHL24TestRequestError(RuntimeError):
 	"""A test that would have reached DHL24 without mocking it, or a live test that would have reached production"""
 
@@ -68,6 +84,17 @@ class AuthData(dict):
 		return repr({**self, "password": "********"})
 
 	__str__ = __repr__
+
+
+def is_live() -> bool:
+	"""Whether the site calls DHL24 (and the other real services): only when its site config says so"""
+	return bool(cint(frappe.conf.get(LIVE_SWITCH)))
+
+
+def require_live():
+	"""Raise DHL24OfflineError unless the site calls DHL24"""
+	if not is_live():
+		raise DHL24OfflineError()
 
 
 def get_wsdl() -> str:
@@ -124,6 +151,8 @@ class DHL24Client:
 	"""The DHL24 WebAPI, with the account of DHL24 Settings"""
 
 	def __init__(self, settings):
+		# Before the WSDL is read, which is a request to DHL24 too
+		require_live()
 		self.soap = get_soap_client(get_wsdl())
 		self.auth = AuthData(username=settings.username, password=settings.get_password("password"))
 
@@ -132,6 +161,7 @@ class DHL24Client:
 
 	def send(self, operation: str, **kwargs):
 		"""An operation of DHL24, whose request has the authData where the operation wants it"""
+		require_live()
 		# Raised anew without the frames of zeep and requests, whose variables hold the request, password and all
 		try:
 			return getattr(self.soap.service, operation)(**kwargs)
@@ -164,8 +194,14 @@ class DHL24Client:
 		return self.call("getTrackAndTraceInfo", shipmentId=shipment_id)
 
 	def delete_shipments(self, shipment_ids: list[str]) -> list:
-		"""Delete shipments that no courier is booked for, returning whether each was (id, result, error)"""
-		return get_items(self.call("deleteShipments", shipments={"item": shipment_ids}))
+		"""
+		Delete shipments that no courier is booked for, returning whether each was (id, result, error), 3 at a
+		time like the shipments DHL24 creates
+		"""
+		results = []
+		for batch in batched(shipment_ids, BATCH_SIZE, strict=False):
+			results += get_items(self.call("deleteShipments", shipments={"item": list(batch)}))
+		return results
 
 	def book_courier(
 		self,

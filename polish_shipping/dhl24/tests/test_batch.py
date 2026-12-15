@@ -15,8 +15,16 @@ from polish_shipping.dhl24.batch import (
 	get_booking_options,
 )
 from polish_shipping.dhl24.client import DHL24Error
+from polish_shipping.dhl24.courier import book_courier
 from polish_shipping.dhl24.provider import ATTEMPT_FIELD, booking_reference, get_site_mark
-from polish_shipping.dhl24.tests.utils import DHL24TestCase, make_address, make_shipment, set_settings
+from polish_shipping.dhl24.tests.utils import (
+	DHL24TestCase,
+	live_switch,
+	make_address,
+	make_shipment,
+	set_settings,
+)
+from polish_shipping.patches.mark_unfinished_dhl24_bookings import legacy_attempt
 
 COURIER = {"from": "10:00", "to": "14:00", "note": "Szkło"}
 
@@ -370,6 +378,35 @@ class TestBookShipments(DHL24TestCase):
 		self.assertIn(earlier_day, messages[1])
 		self.assertCountEqual(self.get_comments(shipment.name, "Info"), messages)
 
+	def test_a_booking_from_before_attempts_is_found_by_the_shipments_name(self):
+		shipment, other = make_shipment(), make_shipment()
+		# As the patch marks a Shipment made before attempts were saved
+		for doc in (shipment, other):
+			doc.db_set(ATTEMPT_FIELD, legacy_attempt(doc.creation), update_modified=False)
+		self.client.get_my_shipments.return_value = [listed("90000000007", "00-001")]
+		self.client.get_labels_data.return_value = [
+			labels_data("90000000007", shipment.name, self.day, reference=shipment.name)
+		]
+
+		book_shipments([shipment.name, other.name], "AH", self.day)
+
+		self.assertEqual(frappe.db.get_value("Shipment", shipment.name, "shipment_id"), "90000000007")
+		# Another Shipment's name isn't this one's: it is booked anew
+		self.assertEqual(frappe.db.get_value("Shipment", other.name, "shipment_id"), "90000000001")
+		self.client.create_shipments.assert_called_once()
+
+	def test_a_shipment_by_its_name_alone_isnt_taken_for_an_attempt_of_today(self):
+		shipment = make_shipment()
+		leave_attempt(shipment)
+		self.client.get_my_shipments.return_value = [listed("90000000007", "00-001")]
+		self.client.get_labels_data.return_value = [
+			labels_data("90000000007", shipment.name, self.day, reference=shipment.name)
+		]
+
+		book_shipments([shipment.name], "AH", self.day)
+
+		self.assertEqual(frappe.db.get_value("Shipment", shipment.name, "shipment_id"), "90000000001")
+
 	def test_only_a_shipment_with_an_attempt_waits_for_dhl24_to_say_what_it_has(self):
 		stopped, other = make_shipment(), make_shipment()
 		leave_attempt(stopped)
@@ -680,6 +717,16 @@ class TestBookRequest(DHL24TestCase):
 			self.assertRaises(frappe.ValidationError, book, self.shipments, "AH", self.tomorrow, 0)
 		enqueue.assert_not_called()
 
+	def test_a_site_that_doesnt_call_dhl24_books_nothing(self):
+		booked = make_shipment(service_provider="DHL24", shipment_id="90000000001", status="Booked")
+		with patch("frappe.enqueue") as enqueue, live_switch(False):
+			with self.assertRaisesRegex(frappe.ValidationError, "integrations_live"):
+				book(self.shipments, "AH", self.tomorrow, 0)
+			with self.assertRaisesRegex(frappe.ValidationError, "integrations_live"):
+				book_courier(json.dumps([booked.name]), self.tomorrow, "10:00", "14:00")
+		enqueue.assert_not_called()
+		self.client.book_courier.assert_not_called()
+
 	def test_booking_options(self):
 		set_settings(product_12=1, default_product="12")
 		self.assertEqual(
@@ -717,6 +764,16 @@ class TestPrinting(DHL24TestCase):
 			with self.subTest(shipment=shipment.name):
 				self.assertRaises(frappe.ValidationError, download_labels, json.dumps([shipment.name]))
 		self.client.get_labels.assert_not_called()
+
+	def test_a_site_that_doesnt_call_dhl24_prints_nothing(self):
+		booked = make_shipment(service_provider="DHL24", shipment_id="90000000001")
+		with live_switch(False):
+			with self.assertRaisesRegex(frappe.ValidationError, "integrations_live"):
+				download_labels(json.dumps([booked.name]))
+			with self.assertRaisesRegex(frappe.ValidationError, "integrations_live"):
+				download_pnp("2026-11-03")
+		self.client.get_labels.assert_not_called()
+		self.client.get_pnp.assert_not_called()
 
 	def test_pnp(self):
 		download_pnp("2026-11-03")

@@ -3,6 +3,7 @@ DHL24, the WebAPI of DHL Parcel Poland (https://dhl24.com.pl), as a shipping pro
 """
 
 import hashlib
+import re
 
 import frappe
 from erpnext_shipping.erpnext_shipping.providers import (
@@ -12,28 +13,71 @@ from erpnext_shipping.erpnext_shipping.providers import (
 )
 from erpnext_shipping.erpnext_shipping.utils import get_tracking_url
 from frappe import _
-from frappe.utils import flt, now_datetime
+from frappe.utils import date_diff, flt, getdate, now_datetime, today
 
 from polish_shipping.dhl24 import request
-from polish_shipping.dhl24.client import DHL24Client, DHL24Error, DHL24UnreachableError, get_items
+from polish_shipping.dhl24.client import (
+	LIVE_SWITCH,
+	DHL24Client,
+	DHL24Error,
+	DHL24OfflineError,
+	DHL24UnreachableError,
+	get_items,
+	is_live,
+)
+from polish_shipping.dhl24.receiver import get_receiver_party
 from polish_shipping.dhl24.request import CARRIER, CURRENCY, PRODUCTS
 
-# What DHL24 answered instead of a result, or that it didn't answer, both of which the user is shown
-DHL24_ERRORS = (DHL24Error, DHL24UnreachableError)
+# What DHL24 answered instead of a result, that it didn't answer, or that the site doesn't call it, all of which the
+# user is shown
+DHL24_ERRORS = (DHL24Error, DHL24UnreachableError, DHL24OfflineError)
 
 # The name the provider is registered under in hooks.py, which Shipments store as their service provider
 PROVIDER = "DHL24"
 
-# DHL24 publishes no list of its tracking codes. A shipment someone received (receivedBy) is delivered; codes
-# join these once DHL24 has been seen answering with them.
-DELIVERED_CODES: set[str] = set()
-RETURNED_CODES: set[str] = set()
+# The codes of getTrackAndTraceInfo's events (ShipmentEvent.status), from DHL's list of them: "DHL24 WebAPI v2",
+# WebAPI/WI-021/4 of 13.01.2021, pages 43-45 (README, "Tracking"). A shipment someone received (receivedBy) is
+# delivered too, whatever its last code.
+DELIVERED_CODES = {
+	"DOR",  # delivered
+	"DOR_LOK",  # to the agreed address
+	"DOR_OTH",  # to another person
+	"DOR_OWL",  # collected at a DHL terminal
+	"DOR_POC",  # to a Postfiliale
+	"DOR_RDZ",  # to a family member
+	"DOR_SAS",  # to a neighbour
+	"PPDOR",  # collected at a DHL terminal
+	"SP_DOR",  # collected at a Parcelshop
+}
+RETURNED_CODES = {
+	"ZWN",  # returned to the sender
+	"ZWR",  # returned to the sender
+	"ZWR_AN",  # wrongly addressed
+	"ZWR_OP",  # refused by the receiver
+	"ZWR_ZB",  # after two attempts and the time to collect it
+	"ZWR_ZT",  # the same, after a call
+}
+# Codes DHL adds later to these two, as it did with the DOR_ and ZWR_ ones
+DELIVERED_PREFIX, RETURNED_PREFIX = "DOR_", "ZWR_"
+# DHL's list has no code for a lost or damaged shipment: such an event is told by its description, which DHL24 gives
+# in Polish ("Przesyłka zaginęła", "Przesyłka uszkodzona"). It is Lost until a later event says otherwise.
+LOST_WORDS = re.compile(r"zagin|uszkodz|\blost\b|\bdamaged?\b", re.IGNORECASE)
+
+# Tracking statuses after which the daily update stops asking DHL24. Lost isn't one: a lost parcel can be found.
+FINAL_STATUSES = ("Delivered", "Returned")
+# The daily update stops asking DHL24 this many days after a Shipment's pickup date, and says so on it
+TRACKING_DAYS = 30
+# The Shipment's field that says when (custom_fields.py)
+TRACKING_STOPPED_FIELD = "dhl24_tracking_stopped"
 
 # The length of Shipment.tracking_status_info, a Data field
 STATUS_INFO_LENGTH = 140
 
 # The Shipment's field that says a booking with DHL24 started (custom_fields.py): see start_attempt
 ATTEMPT_FIELD = "dhl24_booking_attempt"
+# The end of an attempt a patch gave a Shipment that a booking may have left at DHL24 before attempts were saved
+# (patches/mark_unfinished_dhl24_bookings.py), whose DHL24 shipment has the Shipment's name alone as its reference
+LEGACY_ATTEMPT = "before-attempts"
 
 
 class DHL24Provider(ShippingProvider):
@@ -51,6 +95,7 @@ class DHL24Provider(ShippingProvider):
 
 	def get_rate(self, context, product: str) -> dict:
 		"""The rate of one product for the shipment: the net price with the fuel surcharge"""
+		check_live()
 		request.shipment_date(context.pickup_date)
 		shipment = self.get_price_request(self.get_settings(), context)
 		try:
@@ -62,7 +107,9 @@ class DHL24Provider(ShippingProvider):
 		return request.price_request(
 			payment=request.price_payment(settings),
 			shipper=request.address(context.pickup_address, get_pickup_name(context)),
-			receiver=request.receiver(request.address(context.delivery_address, get_delivery_name(context))),
+			receiver=request.receiver(
+				request.address(context.delivery_address, get_receiver_party(context).name)
+			),
 			pieces=request.pieces(context.parcels, has_pallets(context)),
 		)
 
@@ -70,6 +117,8 @@ class DHL24Provider(ShippingProvider):
 		doc = context.doc
 		if doc and doc.shipment_id:
 			frappe.throw(_("Shipment {0} is booked already, as {1}.").format(doc.name, doc.shipment_id))
+		# Before the attempt is saved: a site that doesn't call DHL24 doesn't start one
+		check_live()
 
 		settings = self.get_settings()
 		# The service is what the browser sent back, so the product is one to check
@@ -117,21 +166,37 @@ class DHL24Provider(ShippingProvider):
 		return {**address, **request.contact(contact, context.pickup_address)}
 
 	def get_receiver(self, context) -> dict:
-		address = request.address(context.delivery_address, get_delivery_name(context))
-		contact = context.delivery_contact if context.delivery_contact_name else None
-		return request.receiver({**address, **request.contact(contact, context.delivery_address)})
+		"""The receiver: a gift's recipient when the delivery Address has one, else the Shipment's delivery party"""
+		party = get_receiver_party(context)
+		address = request.address(context.delivery_address, party.name)
+		return request.receiver({**address, **request.contact(party.contact, context.delivery_address)})
 
 	def get_labels(self, shipment):
 		return list(self.get_label_files([shipment.shipment_id]).values())
 
 	def get_label_files(self, shipment_ids: list[str]) -> dict[str, bytes]:
 		"""The labels of DHL24 shipments by number, of the type DHL24 Settings has"""
+		check_live()
 		try:
 			return self.get_client().get_labels(shipment_ids, self.get_settings().label_type or "BLP")
 		except DHL24_ERRORS as e:
 			frappe.throw(e.message, title=_("DHL24"))
 
 	def get_tracking_data(self, shipment):
+		"""
+		Where the shipment is, from DHL24. A person's Update Tracking always asks DHL24; the daily update (no
+		request) doesn't once the Shipment is delivered or returned, or TRACKING_DAYS after its pickup date, nor
+		when the site doesn't call DHL24, and then writes nothing.
+		"""
+		by_person = is_person_request()
+		if not by_person and tracking_stopped(shipment):
+			return None
+		if not is_live():
+			if by_person:
+				check_live()
+			log_offline_skip("tracking")
+			return None
+
 		try:
 			info = self.get_client().get_track_and_trace_info(shipment.shipment_id)
 		except DHL24_ERRORS as e:
@@ -153,6 +218,41 @@ def get_dhl24_provider(service_provider: str | None) -> DHL24Provider | None:
 		return None
 	provider = get_provider(service_provider)
 	return provider if isinstance(provider, DHL24Provider) else None
+
+
+def is_person_request() -> bool:
+	"""Whether a person's request runs this, rather than a background or scheduled job"""
+	return bool(getattr(frappe.local, "request", None))
+
+
+def check_live():
+	"""Tell a person, by throwing, that the site doesn't call DHL24"""
+	if not is_live():
+		frappe.throw(DHL24OfflineError().message, title=_("DHL24"))
+
+
+def log_offline_skip(what: str):
+	"""Say in the app's log, once per job, that a job skipped DHL24 as the site doesn't call it"""
+	if frappe.flags.dhl24_offline_logged:
+		return
+	frappe.flags.dhl24_offline_logged = True
+	frappe.logger("polish_shipping").info(
+		f"DHL24 isn't called, as {LIVE_SWITCH} isn't set in the site config: {what} skipped"
+	)
+
+
+def tracking_stopped(shipment) -> bool:
+	"""
+	Whether the daily update leaves a Shipment's tracking as it is: it is delivered or returned, or its pickup
+	date is TRACKING_DAYS ago, which the Shipment is marked with the first time
+	"""
+	if shipment.tracking_status in FINAL_STATUSES or shipment.get(TRACKING_STOPPED_FIELD):
+		return True
+	sent = shipment.pickup_date or shipment.creation
+	if not sent or date_diff(today(), getdate(sent)) <= TRACKING_DAYS:
+		return False
+	shipment.db_set(TRACKING_STOPPED_FIELD, today(), update_modified=False)
+	return True
 
 
 def booking_reference(shipment: str) -> str:
@@ -255,15 +355,9 @@ def get_rate(client, shipment: dict, product: str, value_of_goods: float) -> dic
 
 def get_status(event, received_by: str | None) -> dict:
 	"""The tracking status of a shipment, from its latest event"""
-	code = event.status if event else None
-	if received_by or code in DELIVERED_CODES:
-		status = "Delivered"
-	elif code in RETURNED_CODES:
-		status = "Returned"
-	else:
-		status = "In Progress"
-
 	info = (event.description if event else None) or ""
+	status = get_tracking_status(event.status if event else None, info, received_by)
+
 	if received_by:
 		info = (
 			_("{0}, received by {1}").format(info, received_by)
@@ -271,6 +365,18 @@ def get_status(event, received_by: str | None) -> dict:
 			else _("Received by {0}").format(received_by)
 		)
 	return {"tracking_status": status, "tracking_status_info": info[:STATUS_INFO_LENGTH]}
+
+
+def get_tracking_status(code: str | None, description: str, received_by: str | None = None) -> str:
+	"""The Shipment's tracking status of a DHL24 event's code and description"""
+	code = (code or "").strip().upper()
+	if received_by or code in DELIVERED_CODES or code.startswith(DELIVERED_PREFIX):
+		return "Delivered"
+	if code in RETURNED_CODES or code.startswith(RETURNED_PREFIX):
+		return "Returned"
+	if LOST_WORDS.search(description or ""):
+		return "Lost"
+	return "In Progress"
 
 
 def get_pickup_name(context) -> str | None:
@@ -286,11 +392,6 @@ def get_pickup_name(context) -> str | None:
 
 	name_field = {"Company": "company_name", "Customer": "customer_name", "Supplier": "supplier_name"}
 	return frappe.db.get_value(party_type, party, name_field[party_type]) or party
-
-
-def get_delivery_name(context) -> str | None:
-	"""The name of the Company, Customer or Supplier the parcels go to"""
-	return context.delivery_company_name
 
 
 def has_pallets(context) -> bool:

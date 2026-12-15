@@ -7,16 +7,20 @@ them with the secrets of development/live-tests.env (development/CLAUDE.md, "Liv
 	docker exec --env-file development/live-tests.env -e LIVE_TESTS=1 ... bench run-tests --app polish_shipping
 
 They work inside the test's transaction like the others, so nothing they make in Frappe is kept, and they
-never reach a production service: the DHL24 client refuses production under a test.
+never reach a production service: the DHL24 client refuses production under a test. They switch the site's
+`integrations_live` on for themselves, in memory, so they run on a throwaway site whose site config doesn't set it.
 """
 
 import os
 import unittest
+from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
 
 SWITCH = "LIVE_TESTS"
+# The site config key every app checks before it calls a real service
+LIVE_SWITCH = "integrations_live"
 
 
 def live_tests_enabled() -> bool:
@@ -42,6 +46,10 @@ class LiveTestCase(IntegrationTestCase):
 		# What lets the app's clients through their guard against tests reaching a service
 		frappe.flags.live_test = True
 		cls.addClassCleanup(setattr, frappe.flags, "live_test", False)
+		# The site config's switch, without which no client calls a real service: on for the class, in memory
+		switch = patch.dict(frappe.conf, {LIVE_SWITCH: 1})
+		switch.start()
+		cls.addClassCleanup(switch.stop)
 
 	@staticmethod
 	def secret(name: str) -> str:

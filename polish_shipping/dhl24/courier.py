@@ -6,7 +6,7 @@ import frappe
 from frappe import _
 from frappe.utils import formatdate, get_time, getdate, today
 
-from polish_shipping.dhl24.provider import DHL24_ERRORS, get_dhl24_provider
+from polish_shipping.dhl24.provider import DHL24_ERRORS, check_live, get_dhl24_provider
 from polish_shipping.dhl24.request import truncate
 
 # What DHL24 takes at most for the note to the courier
@@ -36,6 +36,7 @@ def book_courier(
 
 	day = check_pickup_date(pickup_date)
 	time_from, time_to = check_pickup_time(pickup_from, pickup_to)
+	check_live()
 	return book_courier_for(docs, day, time_from, time_to, additional_info)
 
 
