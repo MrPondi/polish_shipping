@@ -2,6 +2,8 @@
 DHL24, the WebAPI of DHL Parcel Poland (https://dhl24.com.pl), as a shipping provider of erpnext_shipping.
 """
 
+import hashlib
+
 import frappe
 from erpnext_shipping.erpnext_shipping.providers import (
 	ShippingProvider,
@@ -10,7 +12,7 @@ from erpnext_shipping.erpnext_shipping.providers import (
 )
 from erpnext_shipping.erpnext_shipping.utils import get_tracking_url
 from frappe import _
-from frappe.utils import flt
+from frappe.utils import flt, now_datetime
 
 from polish_shipping.dhl24 import request
 from polish_shipping.dhl24.client import DHL24Client, DHL24Error, DHL24UnreachableError, get_items
@@ -29,6 +31,9 @@ RETURNED_CODES: set[str] = set()
 
 # The length of Shipment.tracking_status_info, a Data field
 STATUS_INFO_LENGTH = 140
+
+# The Shipment's field that says a booking with DHL24 started (custom_fields.py): see start_attempt
+ATTEMPT_FIELD = "dhl24_booking_attempt"
 
 
 class DHL24Provider(ShippingProvider):
@@ -81,15 +86,27 @@ class DHL24Provider(ShippingProvider):
 			shipment_date=request.shipment_date(context.pickup_date),
 			content=request.content(context.description_of_content),
 			comment=render_comment(settings, doc),
-			reference=context.shipment,
+			reference=booking_reference(context.shipment) if context.shipment else None,
 		)
 
+		attempt = start_attempt(context) if doc else None
 		try:
 			shipment_ids = self.get_client().create_shipments([shipment])
-		except DHL24_ERRORS as e:
+		except DHL24Error as e:
+			# DHL24 refused it, so it created nothing
+			end_attempt(doc, attempt)
 			frappe.throw(e.message, title=_("DHL24"))
+		except DHL24UnreachableError as e:
+			# DHL24 may have created it without its answer coming back: the attempt is kept, for the next Book
+			frappe.throw(
+				_("{0} DHL24 may have booked it all the same: the next Book with DHL24 looks for it.").format(
+					e.message
+				),
+				title=_("DHL24"),
+			)
 
 		if not shipment_ids:
+			end_attempt(doc, attempt)
 			frappe.throw(_("DHL24 created no shipment, and gave no reason."), title=_("DHL24"))
 
 		return get_booking(shipment_ids[0], product, service.get("total_price"))
@@ -136,6 +153,78 @@ def get_dhl24_provider(service_provider: str | None) -> DHL24Provider | None:
 		return None
 	provider = get_provider(service_provider)
 	return provider if isinstance(provider, DHL24Provider) else None
+
+
+def booking_reference(shipment: str) -> str:
+	"""
+	The reference of a Shipment's DHL24 shipment, by which a booking that stopped before saving it finds it: the
+	Shipment's name and a mark of the site's database. Another site on the same DHL24 account, or a copy of this
+	site restored from a backup, has Shipments of the same names, and a database of its own.
+	"""
+	return f"{shipment}/{get_site_mark()}"
+
+
+def get_site_mark() -> str:
+	"""Six characters that tell this site's database from another's, the name of which isn't printed on waybills"""
+	database = frappe.conf.db_name or frappe.local.site
+	return hashlib.sha256(database.encode()).hexdigest()[:6]
+
+
+def start_attempt(context) -> str:
+	"""
+	Save that a booking of the Shipment with DHL24 starts, before DHL24 is asked to create its shipment: when
+	the booking stops before DHL24's answer is saved (the worker stopped, say), the next one knows to look for
+	it at DHL24. The attempt is committed, and the Shipment locked again until DHL24's answer is saved, so that a
+	second booking of it waits; one that started meanwhile ends this one. An attempt that an earlier booking
+	left is looked for at DHL24 first (batch.EarlierBookings), and the caller says so with
+	`context.checked_attempt`: without it, the Shipment isn't booked.
+	"""
+	name = context.shipment
+	shipment = get_attempt_state(name)
+	if shipment.shipment_id:
+		frappe.throw(_("Shipment {0} is booked already, as {1}.").format(name, shipment.shipment_id))
+	if shipment.attempt and shipment.attempt != getattr(context, "checked_attempt", None):
+		frappe.throw(
+			_(
+				"An earlier booking of Shipment {0} stopped before saving what DHL24 answered, so DHL24 may have it already. Book it from the DHL24 Shipment list, which looks for it there."
+			).format(name),
+			title=_("DHL24"),
+		)
+
+	attempt = f"{now_datetime().isoformat(sep=' ')} {frappe.generate_hash(length=8)}"
+	frappe.db.set_value("Shipment", name, ATTEMPT_FIELD, attempt, update_modified=False)
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit
+
+	# The commit let go of the Shipment: it is locked again, and checked for what changed meanwhile
+	shipment = get_attempt_state(name)
+	if shipment.attempt != attempt or shipment.shipment_id or shipment.docstatus != 1:
+		frappe.throw(
+			_(
+				"Shipment {0} was booked or cancelled by someone else as this booking started. It isn't booked again here."
+			).format(name),
+			title=_("DHL24"),
+		)
+	return attempt
+
+
+def end_attempt(doc, attempt: str | None):
+	"""Clear an attempt that DHL24 answered without creating a shipment, unless another booking started since"""
+	if not (doc and attempt):
+		return
+	if frappe.db.get_value("Shipment", doc.name, ATTEMPT_FIELD) == attempt:
+		frappe.db.set_value("Shipment", doc.name, ATTEMPT_FIELD, None, update_modified=False)
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+
+
+def get_attempt_state(name: str) -> frappe._dict:
+	"""What says whether a Shipment can be booked, read with a lock on it"""
+	return frappe.db.get_value(
+		"Shipment",
+		name,
+		["docstatus", "shipment_id", f"{ATTEMPT_FIELD} as attempt"],
+		as_dict=True,
+		for_update=True,
+	) or frappe.throw(_("Shipment {0} doesn't exist.").format(name))
 
 
 def get_booking(shipment_id: str, product: str, total_price: float | None) -> dict:

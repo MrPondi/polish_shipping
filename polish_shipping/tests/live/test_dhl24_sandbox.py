@@ -1,9 +1,10 @@
 """
 DHL24's sandbox (sandbox.dhl24.com.pl), for real, through the app's own code: DHL24 Settings checking the
 account, a price, and Shipments booked with the provider, their label and tracking, a courier booked for one,
-a shipment found by its Shipment's name when the booking didn't save it, and the Shipments cancelled, which cancels the courier and deletes the DHL24 shipment. It is the sandbox, so
-nothing is sent; each shipment also says it is a test, and is deleted at the end, whatever the test did. What
-the tests make in Frappe, the settings included, is rolled back.
+a shipment found by its Shipment's reference when the booking didn't save it, and the Shipments cancelled,
+which cancels the courier and deletes the DHL24 shipment. It is the sandbox, so nothing is sent; each shipment
+also says it is a test, and is deleted at the end, whatever the test did. What the tests make in Frappe, the
+settings included, is rolled back: the commit of a booking's attempt is left out.
 
 Secrets: DHL_SANDBOX_USERNAME and DHL_SANDBOX_PASSWORD (the WebAPI username and password of a DHL24 sandbox
 account, which DHL gives along with production access) and DHL_SANDBOX_ACCOUNT (its SAP Number).
@@ -18,10 +19,10 @@ from erpnext_shipping.erpnext_shipping.providers import ShipmentContext
 from frappe.utils import getdate, today
 
 from polish_shipping.dhl24 import events
-from polish_shipping.dhl24.batch import find_earlier_bookings, get_shipment_args
+from polish_shipping.dhl24.batch import EarlierBookings, find_earlier_bookings, get_shipment_args
 from polish_shipping.dhl24.client import SANDBOX_WSDL, get_wsdl
 from polish_shipping.dhl24.courier import book_courier_for
-from polish_shipping.dhl24.provider import DHL24_ERRORS, PROVIDER, DHL24Provider
+from polish_shipping.dhl24.provider import DHL24_ERRORS, PROVIDER, DHL24Provider, booking_reference
 from polish_shipping.dhl24.tests.utils import (
 	SETTINGS,
 	clear_settings_cache,
@@ -68,6 +69,13 @@ class TestDHL24Sandbox(LiveTestCase):
 		settings.save()
 		cls.provider = DHL24Provider()
 		cls.pickup_date = next_working_day()
+
+	def setUp(self):
+		super().setUp()
+		# A booking commits its attempt before asking DHL24, which would keep what the test made in Frappe
+		patcher = patch.object(frappe.local.db, "commit")
+		patcher.start()
+		self.addCleanup(patcher.stop)
 
 	def make_shipment(self):
 		"""A submitted Shipment between two real addresses in Warsaw, which DHL24 delivers to"""
@@ -165,9 +173,20 @@ class TestDHL24Sandbox(LiveTestCase):
 		)
 		self.addCleanup(self.delete_shipment_in_dhl24, booked["shipment_id"])
 
-		found = find_earlier_bookings([shipment.name])
+		# The booking saved its attempt before asking DHL24
+		shipment.reload()
+		self.assertTrue(shipment.dhl24_booking_attempt)
 
-		self.assertEqual(list(found), [shipment.name])
-		self.assertEqual(str(found[shipment.name].shipmentId), booked["shipment_id"])
-		self.assertEqual(found[shipment.name].service.product, "AH")
-		self.assertEqual(str(found[shipment.name].shipmentTime.shipmentDate), self.pickup_date.isoformat())
+		earlier = EarlierBookings()
+		found, others = find_earlier_bookings(shipment, earlier)
+
+		self.assertEqual(([str(data.shipmentId) for data in found], others), ([booked["shipment_id"]], []))
+		[data] = found
+		self.assertEqual(data.reference, booking_reference(shipment.name))
+		self.assertEqual(data.service.product, "AH")
+		self.assertEqual(str(data.shipmentTime.shipmentDate), self.pickup_date.isoformat())
+
+		# Once deleted, it isn't listed, and getLabelsData says DHL24 doesn't have it
+		self.provider.get_client().delete_shipments([booked["shipment_id"]])
+		self.assertEqual(find_earlier_bookings(shipment, EarlierBookings()), ([], []))
+		self.assertEqual(earlier.get_one(booked["shipment_id"]), None)

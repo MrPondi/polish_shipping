@@ -197,17 +197,20 @@ class DHL24Client:
 	def get_my_shipments(self, created_from: str, created_to: str) -> list:
 		"""
 		The shipments the account created in the days given, at most 90 (ShipmentBasicData: shipmentId, created,
-		shipper, receiver, orderStatus). DHL24 gives them MY_SHIPMENTS_PAGE at a time.
+		shipper, receiver, orderStatus). DHL24 gives them MY_SHIPMENTS_PAGE at a time, from the `offset`-th: an
+		offset counts shipments, not pages, as its sandbox answers. They aren't in the order created, so one
+		created as they are fetched may come twice, which is kept once.
 		"""
-		shipments = []
+		shipments, offset, seen = [], 0, set()
 		while True:
 			page = get_items(
-				self.call(
-					"getMyShipments", createdFrom=created_from, createdTo=created_to, offset=len(shipments)
-				)
+				self.call("getMyShipments", createdFrom=created_from, createdTo=created_to, offset=offset)
 			)
-			shipments += page
-			if len(page) < MY_SHIPMENTS_PAGE:
+			offset += len(page)
+			new = [item for item in page if str(item.shipmentId) not in seen]
+			seen.update(str(item.shipmentId) for item in new)
+			shipments += new
+			if len(page) < MY_SHIPMENTS_PAGE or not new:
 				return shipments
 
 	def get_labels_data(self, shipment_ids: list[str]) -> list:

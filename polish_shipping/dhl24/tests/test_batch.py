@@ -15,6 +15,7 @@ from polish_shipping.dhl24.batch import (
 	get_booking_options,
 )
 from polish_shipping.dhl24.client import DHL24Error
+from polish_shipping.dhl24.provider import ATTEMPT_FIELD, booking_reference, get_site_mark
 from polish_shipping.dhl24.tests.utils import DHL24TestCase, make_address, make_shipment, set_settings
 
 COURIER = {"from": "10:00", "to": "14:00", "note": "Szkło"}
@@ -23,24 +24,48 @@ COURIER = {"from": "10:00", "to": "14:00", "note": "Szkło"}
 SAVEPOINT = "dhl24_job"
 
 
-def listed(shipment_id: str, postcode: str | None) -> SimpleNamespace:
+# DHL24's answer for a shipment it doesn't have
+NO_SUCH_SHIPMENT = "Błędy walidacji przesyłki: Brak przesyłki o podanym numerze"
+
+
+def listed(shipment_id: str, postcode: str | None, status: str = "Nowa") -> SimpleNamespace:
 	"""A shipment of getMyShipments (ShipmentBasicData)"""
 	return SimpleNamespace(
 		shipmentId=shipment_id,
 		created=today(),
 		receiver=SimpleNamespace(postalCode=postcode),
-		orderStatus="Nowa",
+		orderStatus=status,
 	)
 
 
-def labels_data(shipment_id: str, reference: str, shipment_date: str, product: str = "AH") -> SimpleNamespace:
-	"""A shipment of getLabelsData (ItemToLabelDataResponse)"""
+def labels_data(
+	shipment_id: str,
+	shipment: str,
+	shipment_date: str,
+	product: str = "AH",
+	postcode: str = "00-001",
+	weights: tuple = (2.0,),
+	reference: str | None = None,
+) -> SimpleNamespace:
+	"""
+	A shipment of getLabelsData (ItemToLabelDataResponse), made for a Shipment of this site, to make_shipment's
+	address and parcel: a piece of 2 kg
+	"""
 	return SimpleNamespace(
 		shipmentId=shipment_id,
-		reference=reference,
+		reference=reference or booking_reference(shipment),
 		shipmentTime=SimpleNamespace(shipmentDate=shipment_date),
 		service=SimpleNamespace(product=product),
+		receiver=SimpleNamespace(postalCode=postcode),
+		pieceList=SimpleNamespace(
+			item=[SimpleNamespace(type="PACKAGE", weight=weight, quantity=1) for weight in weights]
+		),
 	)
+
+
+def leave_attempt(shipment, day: str | None = None):
+	"""What a booking that stopped before saving DHL24's answer leaves on the Shipment"""
+	shipment.db_set(ATTEMPT_FIELD, f"{day or today()} 09:00:00 _earlier", update_modified=False)
 
 
 class TestBookShipments(DHL24TestCase):
@@ -100,6 +125,7 @@ class TestBookShipments(DHL24TestCase):
 			shipment_id="90000000009",
 			status="Booked",
 			pickup_address_name=self.warehouse,
+			pickup_date=self.day,
 		)
 		draft = make_shipment(docstatus=0)
 		booked_elsewhere = make_shipment(service_provider="SendCloud", shipment_id="123", status="Booked")
@@ -123,8 +149,8 @@ class TestBookShipments(DHL24TestCase):
 				"pickup_date": self.day,
 			},
 		)
-		# DHL24 is asked once for what earlier bookings left, since the Shipments to book were made
-		self.client.get_my_shipments.assert_called_once_with(today(), today())
+		# No booking of them stopped midway, so DHL24 isn't asked what one left
+		self.client.get_my_shipments.assert_not_called()
 		self.client.get_labels_data.assert_not_called()
 
 		[sent] = self.client.create_shipments.call_args.args[0]
@@ -138,6 +164,8 @@ class TestBookShipments(DHL24TestCase):
 			(to_book.service_provider, to_book.shipment_id, to_book.carrier_service, to_book.status),
 			("DHL24", "90000000001", "Domestic", "Booked"),
 		)
+		# The attempt is over
+		self.assertIsNone(to_book.get(ATTEMPT_FIELD))
 		self.assertEqual(
 			(str(to_book.pickup_date), str(to_book.pickup_from), to_book.courier_booking),
 			(self.day, "10:00:00", "ORDER-1"),
@@ -243,17 +271,38 @@ class TestBookShipments(DHL24TestCase):
 		self.client.create_shipments.assert_called_once()
 		self.assertEqual(self.get_summary()["labels"], [shipment.name])
 
+	def test_a_booking_is_told_as_booked_when_its_failure_after_it_cant_be_logged(self):
+		shipment = make_shipment(shipment_delivery_note=[{"delivery_note": "_Test DN 1"}])
+		# The database went away after the booking was committed
+		frappe.local.db.rollback.side_effect = frappe.db.OperationalError(2006, "MySQL server has gone away")
+
+		with (
+			patch(
+				"polish_shipping.dhl24.batch.update_delivery_note",
+				side_effect=frappe.db.OperationalError(2006, "MySQL server has gone away"),
+			),
+			patch("polish_shipping.dhl24.batch.update_tracking", side_effect=ConnectionError("gone")),
+			patch.object(frappe, "log_error", return_value=frappe._dict(name="_Test Log")),
+		):
+			book_shipments([shipment.name], "AH", self.day)
+
+		summary = self.get_summary()
+		self.assertEqual((summary["booked"], summary["failed"]), ([shipment.name], []))
+		[warning] = summary["warnings"]
+		self.assertIn("couldn't be logged", warning["message"])
+
 	def test_a_booking_that_stopped_before_saving_is_taken_up_next_time(self):
 		shipment = make_shipment()
 		self.emulate_transactions()
 
-		# The worker is stopped as DHL24's answer is committed: the Shipment is left as it was
+		# The worker is stopped as DHL24's answer is committed, after the attempt was: the Shipment is left as
+		# it was, but for the attempt
 		savepoint = frappe.local.db.commit.side_effect
 		commits = []
 
 		def commit(*args, **kwargs):
 			commits.append(1)
-			if len(commits) == 1:
+			if len(commits) == 2:
 				raise ConnectionError("Lost connection to MariaDB")
 			savepoint()
 
@@ -264,6 +313,7 @@ class TestBookShipments(DHL24TestCase):
 		self.assertEqual([row["shipment"] for row in self.get_summary()["failed"]], [shipment.name])
 		shipment.reload()
 		self.assertEqual((shipment.shipment_id, shipment.status), (None, "Submitted"))
+		self.assertTrue(shipment.get(ATTEMPT_FIELD))
 
 		# DHL24 has it all the same, under the Shipment's name
 		self.client.get_my_shipments.return_value = [listed("90000000001", "00-001")]
@@ -275,10 +325,12 @@ class TestBookShipments(DHL24TestCase):
 		self.client.get_labels_data.assert_called_once_with(["90000000001"])
 		shipment.reload()
 		self.assertEqual((shipment.shipment_id, shipment.status), ("90000000001", "Booked"))
+		self.assertIsNone(shipment.get(ATTEMPT_FIELD))
 		self.assertEqual(self.get_summary()["booked"], [shipment.name])
 
 	def test_a_shipment_an_earlier_booking_left_at_dhl24_is_taken(self):
 		shipment = make_shipment()
+		leave_attempt(shipment, add_days(today(), -3))
 		make_shipment(service_provider="DHL24", shipment_id="90000000005", status="Booked")
 		earlier_day = add_days(today(), 1)
 		self.client.get_my_shipments.return_value = [
@@ -292,12 +344,15 @@ class TestBookShipments(DHL24TestCase):
 		]
 		self.client.get_labels_data.return_value = [
 			labels_data("90000000007", shipment.name, earlier_day, "AH"),
-			labels_data("90000000008", "SHIPMENT-OF-ANOTHER-SITE", earlier_day),
+			# A Shipment of the same name, of another site on the account
+			labels_data("90000000008", shipment.name, earlier_day, reference=f"{shipment.name}/ffffff"),
 		]
 
 		book_shipments([shipment.name], "AH", self.day)
 
 		self.client.create_shipments.assert_not_called()
+		# Asked of the shipments made since the day before the attempt
+		self.client.get_my_shipments.assert_called_once_with(add_days(today(), -4), today())
 		self.client.get_labels_data.assert_called_once_with(["90000000007", "90000000008"])
 		shipment.reload()
 		self.assertEqual(
@@ -315,18 +370,253 @@ class TestBookShipments(DHL24TestCase):
 		self.assertIn(earlier_day, messages[1])
 		self.assertCountEqual(self.get_comments(shipment.name, "Info"), messages)
 
-	def test_nothing_is_booked_when_dhl24_cant_say_what_it_has(self):
-		shipments = [make_shipment().name, make_shipment().name]
+	def test_only_a_shipment_with_an_attempt_waits_for_dhl24_to_say_what_it_has(self):
+		stopped, other = make_shipment(), make_shipment()
+		leave_attempt(stopped)
 		self.client.get_my_shipments.side_effect = DHL24Error("Serwis chwilowo niedostępny")
 
-		book_shipments(shipments, "AH", self.day)
+		book_shipments([stopped.name, other.name], "AH", self.day)
 
 		summary = self.get_summary()
-		self.assertEqual([row["shipment"] for row in summary["failed"]], shipments)
+		self.assertEqual([row["shipment"] for row in summary["failed"]], [stopped.name])
 		self.assertIn("Serwis chwilowo niedostępny", summary["failed"][0]["error"])
-		# Asked once for the batch
+		self.assertEqual(summary["booked"], [other.name])
 		self.client.get_my_shipments.assert_called_once()
+		self.client.create_shipments.assert_called_once()
+		# Its attempt is kept, for the next Book
+		self.assertTrue(frappe.db.get_value("Shipment", stopped.name, ATTEMPT_FIELD))
+
+	def test_what_another_booking_left_while_this_one_ran_is_found(self):
+		"""
+		Another user's booking of the second Shipment stops after DHL24 created its shipment, while this one
+		books the first: the second is looked for again once this one gets to it, and isn't booked twice. The
+		first was looked for at DHL24 before that, as an earlier booking of it stopped too.
+		"""
+		first, second = make_shipment(), make_shipment()
+		leave_attempt(first)
+		self.emulate_transactions()
+
+		def create_shipments(shipments):
+			if shipments[0]["reference"] == booking_reference(first.name):
+				# Meanwhile, the other booking's worker stopped after DHL24 created 90000000002
+				frappe.db.set_value(
+					"Shipment",
+					second.name,
+					ATTEMPT_FIELD,
+					f"{today()} 09:00:00 _other",
+					update_modified=False,
+				)
+				self.client.get_my_shipments.return_value = [listed("90000000002", "00-001")]
+				self.client.get_labels_data.return_value = [labels_data("90000000002", second.name, self.day)]
+				return ["90000000001"]
+			return ["90000000003"]
+
+		self.client.create_shipments.side_effect = create_shipments
+
+		book_shipments([first.name, second.name], "AH", self.day)
+
+		self.assertEqual(self.client.create_shipments.call_count, 1)
+		# Asked for each, once it was locked
+		self.assertEqual(self.client.get_my_shipments.call_count, 2)
+		self.assertEqual(frappe.db.get_value("Shipment", first.name, "shipment_id"), "90000000001")
+		self.assertEqual(frappe.db.get_value("Shipment", second.name, "shipment_id"), "90000000002")
+		summary = self.get_summary()
+		self.assertEqual((summary["booked"], summary["failed"]), ([first.name, second.name], []))
+
+	def test_a_booking_that_started_as_this_one_did_ends_this_one(self):
+		"""Another booking takes the Shipment between this one's commit of its attempt and its lock again"""
+		shipment = make_shipment()
+		self.emulate_transactions()
+		savepoint = frappe.local.db.commit.side_effect
+		commits = []
+
+		def commit(*args, **kwargs):
+			commits.append(1)
+			if len(commits) == 1:
+				frappe.db.set_value(
+					"Shipment",
+					shipment.name,
+					ATTEMPT_FIELD,
+					f"{today()} 09:00:00 _other",
+					update_modified=False,
+				)
+			savepoint()
+
+		frappe.local.db.commit.side_effect = commit
+
+		book_shipments([shipment.name], "AH", self.day)
+
 		self.client.create_shipments.assert_not_called()
+		[failed] = self.get_summary()["failed"]
+		self.assertIn("booked or cancelled by someone else", failed["error"])
+		# The other booking's attempt stays
+		self.assertEqual(
+			frappe.db.get_value("Shipment", shipment.name, ATTEMPT_FIELD), f"{today()} 09:00:00 _other"
+		)
+
+	def test_more_than_one_shipment_earlier_bookings_left_takes_none(self):
+		shipment, other = make_shipment(), make_shipment()
+		leave_attempt(shipment)
+		self.client.get_my_shipments.return_value = [
+			listed("90000000007", "00-001"),
+			listed("90000000008", "00-001"),
+		]
+		self.client.get_labels_data.return_value = [
+			labels_data("90000000007", shipment.name, self.day),
+			labels_data("90000000008", shipment.name, self.day),
+		]
+		self.client.create_shipments.return_value = ["90000000009"]
+
+		book_shipments([shipment.name, other.name], "AH", self.day)
+
+		summary = self.get_summary()
+		[failed] = summary["failed"]
+		self.assertEqual(failed["shipment"], shipment.name)
+		self.assertIn("90000000007, 90000000008", failed["error"])
+		self.assertEqual(summary["booked"], [other.name])
+		# Neither is taken, nor another booked, and the attempt stays until it is settled in DHL24
+		shipment.reload()
+		self.assertEqual((shipment.shipment_id, shipment.status), (None, "Submitted"))
+		self.assertTrue(shipment.get(ATTEMPT_FIELD))
+		self.client.create_shipments.assert_called_once()
+		[sent] = self.client.create_shipments.call_args.args[0]
+		self.assertEqual(sent["reference"], booking_reference(other.name))
+
+	def test_a_shipment_with_its_reference_that_goes_elsewhere_isnt_taken(self):
+		shipment = make_shipment()
+		leave_attempt(shipment)
+		self.client.get_my_shipments.return_value = [
+			listed("90000000007", "00-001"),
+			listed("90000000008", "00-001"),
+			listed("90000000009", None),
+		]
+		self.client.get_labels_data.return_value = [
+			# To another postcode, which getMyShipments didn't give
+			labels_data("90000000009", shipment.name, self.day, postcode="31-000"),
+			# Other parcels
+			labels_data("90000000007", shipment.name, self.day, weights=(2.0, 5.0)),
+			labels_data("90000000008", shipment.name, self.day, weights=(3.0,)),
+		]
+
+		book_shipments([shipment.name], "AH", self.day)
+
+		# Booked anew, and the user told of them
+		self.client.create_shipments.assert_called_once()
+		self.assertEqual(frappe.db.get_value("Shipment", shipment.name, "shipment_id"), "90000000001")
+		messages = [row["message"] for row in self.get_summary()["warnings"]]
+		self.assertEqual(len(messages), 3)
+		for shipment_id in ("90000000007", "90000000008", "90000000009"):
+			self.assertTrue(any(shipment_id in message for message in messages), shipment_id)
+
+	def test_parcels_a_row_counts_are_a_piece_each(self):
+		shipment = make_shipment(
+			parcels=[
+				{"length": 30, "width": 20, "height": 10, "weight": 2, "count": 2},
+				{"length": 10, "width": 10, "height": 10, "weight": 1.25, "count": 1},
+			]
+		)
+		leave_attempt(shipment)
+		self.client.get_my_shipments.return_value = [listed("90000000007", "00-001")]
+		self.client.get_labels_data.return_value = [
+			labels_data("90000000007", shipment.name, self.day, weights=(2.0, 2.0, 1.25))
+		]
+
+		book_shipments([shipment.name], "AH", self.day)
+
+		self.client.create_shipments.assert_not_called()
+		self.assertEqual(frappe.db.get_value("Shipment", shipment.name, "shipment_id"), "90000000007")
+
+	def test_deleted_shipments_are_left_out(self):
+		shipment = make_shipment()
+		leave_attempt(shipment)
+		self.client.get_my_shipments.return_value = [
+			listed("90000000006", "00-001", status="Usunięta"),
+			listed("90000000007", "00-001"),
+			# Deleted as the lookup ran: getLabelsData faults for all three it is asked of
+			listed("90000000008", "00-001", status="Zamówiony kurier"),
+		]
+
+		def get_labels_data(shipment_ids):
+			if "90000000008" in shipment_ids:
+				raise DHL24Error(NO_SUCH_SHIPMENT)
+			return [labels_data("90000000007", shipment.name, self.day)]
+
+		self.client.get_labels_data.side_effect = get_labels_data
+
+		book_shipments([shipment.name], "AH", self.day)
+
+		self.assertEqual(
+			[call.args[0] for call in self.client.get_labels_data.call_args_list],
+			[["90000000007", "90000000008"], ["90000000007"], ["90000000008"]],
+		)
+		self.client.create_shipments.assert_not_called()
+		self.assertEqual(frappe.db.get_value("Shipment", shipment.name, "shipment_id"), "90000000007")
+
+	def test_a_fault_of_one_shipment_at_dhl24_holds_only_the_shipments_it_may_be_for(self):
+		held = make_shipment()
+		elsewhere = make_shipment(
+			delivery_address_name=make_address("_Test DHL24 Kraków", "Wąwozowa 2", pincode="31-000")
+		)
+		for shipment in (held, elsewhere):
+			leave_attempt(shipment)
+		self.client.get_my_shipments.return_value = [listed("90000000007", "00-001")]
+		self.client.get_labels_data.side_effect = DHL24Error("Błąd wewnętrzny")
+		self.client.create_shipments.return_value = ["90000000009"]
+
+		book_shipments([held.name, elsewhere.name], "AH", self.day)
+
+		summary = self.get_summary()
+		[failed] = summary["failed"]
+		self.assertEqual(failed["shipment"], held.name)
+		self.assertIn("90000000007: Błąd wewnętrzny", failed["error"])
+		# 90000000007 goes to Warsaw: the Shipment to Kraków is booked, without asking of it
+		self.assertEqual(summary["booked"], [elsewhere.name])
+		self.client.get_labels_data.assert_called_with(["90000000007"])
+		self.assertEqual(self.client.get_labels_data.call_count, 2)
+
+	def test_no_courier_for_a_shipment_dhl24_has_sent_on_another_day(self):
+		taken, booked = (
+			make_shipment(pickup_address_name=self.warehouse),
+			make_shipment(pickup_address_name=self.warehouse),
+		)
+		leave_attempt(taken)
+		other_day = add_days(today(), 1)
+		self.client.get_my_shipments.return_value = [listed("90000000007", "00-001")]
+		self.client.get_labels_data.return_value = [labels_data("90000000007", taken.name, other_day)]
+		self.client.create_shipments.return_value = ["90000000008"]
+
+		book_shipments([taken.name, booked.name], "AH", self.day, COURIER)
+
+		summary = self.get_summary()
+		self.assertEqual(summary["couriers"], [{"booking": "ORDER-1", "shipments": [booked.name]}])
+		self.client.book_courier.assert_called_once_with(self.day, "10:00", "14:00", ["90000000008"], "Szkło")
+		# The taken one keeps its day, and the user is told to book its courier
+		self.assertEqual(
+			(str(frappe.db.get_value("Shipment", taken.name, "pickup_date")), None),
+			(other_day, frappe.db.get_value("Shipment", taken.name, "courier_booking")),
+		)
+		courier_warnings = [
+			row["message"] for row in summary["warnings"] if row["message"].startswith("No courier")
+		]
+		self.assertEqual(len(courier_warnings), 1)
+		self.assertIn(other_day, courier_warnings[0])
+
+	def test_a_shipment_is_taken_without_its_price(self):
+		shipment = make_shipment()
+		leave_attempt(shipment)
+		self.client.get_my_shipments.return_value = [listed("90000000007", "00-001")]
+		self.client.get_labels_data.return_value = [labels_data("90000000007", shipment.name, self.day)]
+		self.client.get_price.side_effect = DHL24Error("Cennik niedostępny")
+
+		book_shipments([shipment.name], "AH", self.day)
+
+		summary = self.get_summary()
+		self.assertEqual(summary["booked"], [shipment.name])
+		self.assertEqual(
+			frappe.db.get_value("Shipment", shipment.name, ["shipment_id", "shipment_amount"]),
+			("90000000007", 0.0),
+		)
+		self.assertTrue(any("Cennik niedostępny" in row["message"] for row in summary["warnings"]))
 
 	def test_dhl24_isnt_asked_when_nothing_is_to_book(self):
 		booked = make_shipment(service_provider="DHL24", shipment_id="90000000009", status="Booked")

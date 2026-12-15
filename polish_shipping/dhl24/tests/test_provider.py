@@ -1,5 +1,6 @@
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import frappe
 from erpnext_shipping.erpnext_shipping.providers import ShipmentContext, get_provider
@@ -7,8 +8,15 @@ from erpnext_shipping.erpnext_shipping.shipping import create_shipment, fetch_sh
 from frappe.utils import add_days, today
 
 from polish_shipping.dhl24.batch import get_shipment_args
-from polish_shipping.dhl24.client import DHL24Error
-from polish_shipping.dhl24.provider import DHL24Provider, get_dhl24_provider, get_sales_orders
+from polish_shipping.dhl24.client import DHL24Error, DHL24UnreachableError
+from polish_shipping.dhl24.provider import (
+	ATTEMPT_FIELD,
+	DHL24Provider,
+	booking_reference,
+	get_dhl24_provider,
+	get_sales_orders,
+	get_site_mark,
+)
 from polish_shipping.dhl24.tests.utils import DHL24TestCase, make_pdf, make_shipment, set_settings
 
 PROVIDER_PATH = "polish_shipping.dhl24.provider.DHL24Provider"
@@ -94,13 +102,98 @@ class TestBooking(DHL24TestCase):
 			},
 		)
 		[sent] = self.client.create_shipments.call_args.args[0]
-		self.assertEqual(sent["reference"], shipment.name)
+		self.assertEqual(sent["reference"], f"{shipment.name}/{get_site_mark()}")
 		self.assertEqual(sent["content"], "_Test robot")
 		self.assertEqual(sent["shipmentDate"], add_days(today(), 1))
 		self.assertEqual(sent["service"], {"product": "AH", "insurance": True, "insuranceValue": 1500.0})
 		self.assertEqual(sent["shipper"]["contactPerson"], "Jan _Test Kowalska")
 		self.assertEqual(sent["receiver"]["contactPhone"], "600100200")
 		self.assertNotIn("country", sent["shipper"])
+
+	def test_the_reference_tells_this_site_from_another(self):
+		mark = get_site_mark()
+		self.assertRegex(mark, r"^[0-9a-f]{6}$")
+		self.assertEqual(booking_reference("SHIP-00001"), f"SHIP-00001/{mark}")
+
+		with patch.dict(frappe.conf, {"db_name": "_another_site_s_database"}):
+			self.assertNotEqual(get_site_mark(), mark)
+
+	def test_attempt_is_committed_before_dhl24_is_asked(self):
+		shipment = make_shipment()
+		self.assertIsNone(frappe.db.get_value("Shipment", shipment.name, ATTEMPT_FIELD))
+
+		def create_shipments(shipments):
+			# Saved and committed by now
+			self.assertTrue(frappe.db.get_value("Shipment", shipment.name, ATTEMPT_FIELD))
+			self.commit.assert_called_once()
+			return ["90000000001"]
+
+		self.client.create_shipments.side_effect = create_shipments
+		DHL24Provider().create_shipment(make_context(shipment), {"service_id": "AH"})
+
+		self.client.create_shipments.assert_called_once()
+		# Its caller saves DHL24's number with it
+		attempt = frappe.db.get_value("Shipment", shipment.name, ATTEMPT_FIELD)
+		self.assertRegex(attempt, rf"^{today()} \d\d:\d\d:\d\d")
+
+	def test_attempt_dhl24_refused_is_cleared_and_one_it_may_have_booked_kept(self):
+		cases = {
+			"refused": (DHL24Error("Nieprawidłowy kod pocztowy"), False),
+			"no answer": (DHL24UnreachableError(TimeoutError("Read timed out")), True),
+		}
+		for case, (error, kept) in cases.items():
+			with self.subTest(case=case):
+				shipment = make_shipment()
+				self.client.create_shipments.side_effect = error
+
+				with self.assertRaises(frappe.ValidationError) as raised:
+					DHL24Provider().create_shipment(make_context(shipment), {"service_id": "AH"})
+
+				attempt = frappe.db.get_value("Shipment", shipment.name, ATTEMPT_FIELD)
+				self.assertEqual(bool(attempt), kept)
+				if kept:
+					self.assertIn("the next Book with DHL24 looks for it", str(raised.exception))
+
+	def test_attempt_an_earlier_booking_left_is_booked_only_once_looked_for(self):
+		shipment = make_shipment()
+		shipment.db_set(ATTEMPT_FIELD, f"{today()} 09:00:00 _test")
+
+		# Through erpnext_shipping's own create_shipment, which doesn't look for it
+		self.assertRaises(
+			frappe.ValidationError,
+			DHL24Provider().create_shipment,
+			make_context(shipment),
+			{"service_id": "AH"},
+		)
+		self.client.create_shipments.assert_not_called()
+
+		# The DHL24 Shipment list looked for it, and found none
+		context = make_context(shipment)
+		context.checked_attempt = f"{today()} 09:00:00 _test"
+		DHL24Provider().create_shipment(context, {"service_id": "AH"})
+		self.client.create_shipments.assert_called_once()
+
+	def test_booking_that_started_meanwhile_or_a_cancel_ends_this_one(self):
+		cases = {
+			"another booking": {ATTEMPT_FIELD: f"{today()} 09:00:00 _another"},
+			"cancelled": {"docstatus": 2},
+			"booked": {"shipment_id": "90000000009"},
+		}
+		for case, values in cases.items():
+			with self.subTest(case=case):
+				shipment = make_shipment()
+				# As the attempt is committed, and the Shipment isn't locked, another one gets to it
+				self.commit.side_effect = lambda values=values, name=shipment.name: frappe.db.set_value(
+					"Shipment", name, values, update_modified=False
+				)
+
+				self.assertRaises(
+					frappe.ValidationError,
+					DHL24Provider().create_shipment,
+					make_context(shipment),
+					{"service_id": "AH"},
+				)
+				self.client.create_shipments.assert_not_called()
 
 	def test_booked_shipment_isnt_booked_again(self):
 		shipment = make_shipment(service_provider="DHL24", shipment_id="90000000009")
