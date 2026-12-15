@@ -9,7 +9,7 @@ from frappe.utils import today
 from requests.exceptions import ConnectionError
 
 from polish_shipping.dhl24.client import DHL24Error, DHL24UnreachableError
-from polish_shipping.dhl24.tests.utils import SETTINGS, clear_settings_cache
+from polish_shipping.dhl24.tests.utils import SETTINGS, clear_settings_cache, live_switch
 
 CLIENT = "polish_shipping.polish_shipping.doctype.dhl24_settings.dhl24_settings.DHL24Client"
 
@@ -28,6 +28,9 @@ class TestDHL24Settings(IntegrationTestCase):
 		patcher = patch(CLIENT)
 		self.client_class = patcher.start()
 		self.addCleanup(patcher.stop)
+		patcher = live_switch()
+		patcher.start()
+		self.addCleanup(patcher.stop)
 
 	def test_credentials_are_checked(self):
 		make_settings().save()
@@ -43,6 +46,12 @@ class TestDHL24Settings(IntegrationTestCase):
 			ConnectionError("No route")
 		)
 		self.assertRaises(frappe.ValidationError, make_settings().save)
+
+	def test_a_site_that_doesnt_call_dhl24_saves_them_unchecked_and_says_so(self):
+		with live_switch(False):
+			make_settings().save()
+		self.client_class.assert_not_called()
+		self.assertIn("integrations_live", frappe.message_log[-1].get("message"))
 
 	def test_disabled_settings_arent_checked(self):
 		make_settings(enabled=0, account_number="not a number").save()

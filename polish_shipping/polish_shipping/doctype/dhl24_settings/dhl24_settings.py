@@ -7,7 +7,13 @@ from frappe.model.document import Document
 from frappe.utils import today
 from frappe.utils.jinja import validate_template
 
-from polish_shipping.dhl24.client import DHL24Client, DHL24Error, DHL24UnreachableError
+from polish_shipping.dhl24.client import (
+	LIVE_SWITCH,
+	DHL24Client,
+	DHL24Error,
+	DHL24UnreachableError,
+	is_live,
+)
 from polish_shipping.dhl24.request import PRODUCTS
 
 
@@ -39,6 +45,16 @@ class DHL24Settings(Document):
 			)
 
 	def check_credentials(self):
+		if not is_live():
+			# Saved all the same: a copy of a site keeps the settings it was copied with
+			frappe.msgprint(
+				_(
+					"The username and password weren't checked with DHL24, as this site doesn't call it: {0} isn't set in its site config."
+				).format(LIVE_SWITCH),
+				title=_("DHL24"),
+				indicator="orange",
+			)
+			return
 		# Today's shipment count is the cheapest request that needs a valid username and password
 		try:
 			DHL24Client(self).get_my_shipments_count(today(), today())

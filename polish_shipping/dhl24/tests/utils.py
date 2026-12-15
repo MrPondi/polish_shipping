@@ -9,7 +9,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, today
 from pypdf import PdfWriter
 
-from polish_shipping.dhl24.client import DHL24Client
+from polish_shipping.dhl24.client import LIVE_SWITCH, DHL24Client
 from polish_shipping.dhl24.provider import DHL24Provider
 from polish_shipping.install import make_parcel_service
 
@@ -35,6 +35,11 @@ PARCELS = [{"length": 30, "width": 20, "height": 10.5, "weight": 2, "count": 1}]
 def set_settings(**values):
 	"""Set DHL24 Settings without saving them, as a save asks DHL24 whether the username is right"""
 	frappe.db.set_single_value("DHL24 Settings", {**SETTINGS, **values})
+
+
+def live_switch(on: bool = True):
+	"""The site config's integrations_live, on or off for a test (patch.dict, which restores it)"""
+	return patch.dict(frappe.conf, {LIVE_SWITCH: 1 if on else 0})
 
 
 def clear_settings_cache():
@@ -163,6 +168,10 @@ class DHL24TestCase(IntegrationTestCase):
 		self.addCleanup(frappe.db.rollback)
 		set_settings()
 		make_parcel_service()
+		# The site calls DHL24, which answers from memory: tests of a site that doesn't switch it off
+		patcher = live_switch()
+		patcher.start()
+		self.addCleanup(patcher.stop)
 		self.client = make_client()
 		patcher = patch.object(DHL24Provider, "get_client", return_value=self.client)
 		patcher.start()

@@ -34,5 +34,19 @@ def get_custom_fields():
 				"insert_after": "courier_booking",
 				"module": "Polish Shipping",
 			},
+			{
+				"fieldname": "dhl24_tracking_stopped",
+				"label": _("DHL24 Tracking Stopped"),
+				"fieldtype": "Date",
+				"description": _(
+					"When the daily tracking update stopped asking DHL24 where the parcel is, 30 days after its pickup date. Update Tracking still asks."
+				),
+				"read_only": 1,
+				"allow_on_submit": 1,
+				"no_copy": 1,
+				"depends_on": "dhl24_tracking_stopped",
+				"insert_after": "tracking_status_info",
+				"module": "Polish Shipping",
+			},
 		]
 	}

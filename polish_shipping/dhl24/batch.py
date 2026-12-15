@@ -19,8 +19,10 @@ from polish_shipping.dhl24.courier import book_courier_for, check_pickup_date, c
 from polish_shipping.dhl24.provider import (
 	ATTEMPT_FIELD,
 	DHL24_ERRORS,
+	LEGACY_ATTEMPT,
 	PROVIDER,
 	booking_reference,
+	check_live,
 	get_booking,
 	get_dhl24_provider,
 	has_pallets,
@@ -75,6 +77,7 @@ def book(
 	for name in shipments:
 		frappe.has_permission("Shipment", "write", doc=name, throw=True)
 
+	check_live()
 	if product not in get_enabled_settings().get_products():
 		frappe.throw(_("{0} isn't one of the services of DHL24 Settings.").format(product))
 
@@ -430,8 +433,11 @@ def find_earlier_bookings(doc, earlier: EarlierBookings | None = None) -> tuple[
 	if not candidates:
 		return [], []
 
-	reference = booking_reference(doc.name)
-	carrying = [data for data in earlier.get_labels_data(candidates) if data.reference == reference]
+	references = {booking_reference(doc.name)}
+	if str(doc.get(ATTEMPT_FIELD)).endswith(LEGACY_ATTEMPT):
+		# Booked before the reference had the site's mark: by the Shipment's name alone
+		references.add(doc.name)
+	carrying = [data for data in earlier.get_labels_data(candidates) if data.reference in references]
 	found = [data for data in carrying if is_for_shipment(data, doc, postcode)]
 	return found, [data for data in carrying if data not in found]
 
@@ -532,6 +538,7 @@ def download_labels(shipments: list[str] | str):
 def download_pnp(date: str | None = None):
 	"""DHL24's protocol of the shipments sent on a day (PNP), which the courier signs"""
 	frappe.has_permission("Shipment", "read", throw=True)
+	check_live()
 	day = getdate(date or today())
 	try:
 		pnp = get_dhl24_provider(PROVIDER).get_client().get_pnp(day.isoformat())

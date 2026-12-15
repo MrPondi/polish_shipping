@@ -22,12 +22,14 @@ from polish_shipping.dhl24.client import (
 	SANDBOX_WSDL,
 	DHL24Client,
 	DHL24Error,
+	DHL24OfflineError,
 	DHL24TestRequestError,
 	DHL24UnreachableError,
 	GuardedTransport,
 	get_items,
 	get_wsdl,
 )
+from polish_shipping.dhl24.tests.utils import live_switch
 
 WSDL = Path(__file__).parent / "fixtures" / "webapi2.wsdl"
 NAMESPACE = "https://sandbox.dhl24.com.pl/webapi2/provider/service.html?ws=1"
@@ -97,9 +99,9 @@ class TestDHL24Client(UnitTestCase):
 	def make_client(self, **answers) -> DHL24Client:
 		self.transport = FakeTransport({operation: list(answers) for operation, answers in answers.items()})
 		self.soap.transport = self.transport
-		patcher = patch.dict(dhl24_client._soap_clients, {SANDBOX_WSDL: self.soap})
-		patcher.start()
-		self.addCleanup(patcher.stop)
+		for patcher in (patch.dict(dhl24_client._soap_clients, {SANDBOX_WSDL: self.soap}), live_switch()):
+			patcher.start()
+			self.addCleanup(patcher.stop)
 		return DHL24Client(FakeSettings(username="_Test user"))
 
 	def test_shipment_is_created(self):
@@ -209,6 +211,24 @@ class TestDHL24Client(UnitTestCase):
 				[(row.id, row.result, row.error) for row in results],
 				[("1", True, None), ("2", False, "Kurier zamówiony")],
 			)
+
+	def test_shipments_are_deleted_three_at_a_time(self):
+		client = self.make_client(
+			deleteShipments=[
+				answer(
+					"deleteShipments",
+					"".join(f"<item><id>{n}</id><result>true</result></item>" for n in "123"),
+				),
+				answer("deleteShipments", "<item><id>4</id><result>true</result></item>"),
+			]
+		)
+
+		results = client.delete_shipments(["1", "2", "3", "4"])
+
+		self.assertEqual([row.id for row in results], ["1", "2", "3", "4"])
+		self.assertEqual(
+			[len(body.findall("shipments/item")) for _op, body in self.transport.requests], [3, 1]
+		)
 
 	def test_courier_booking(self):
 		client = self.make_client(bookCourier=[answer("bookCourier", "<item>ORDER-1</item>")])
@@ -399,6 +419,35 @@ class TestDHL24Production(UnitTestCase):
 		self.post_xml.assert_called_once()
 
 	def test_a_client_that_isnt_mocked_doesnt_read_the_wsdl(self):
-		with patch.dict(dhl24_client._soap_clients, clear=True):
+		with patch.dict(dhl24_client._soap_clients, clear=True), live_switch():
 			with self.assertRaisesRegex(DHL24TestRequestError, "Tests must not call DHL24"):
 				DHL24Client(FakeSettings(username="_Test user"))
+
+
+class TestLiveSwitch(UnitTestCase):
+	"""A site calls DHL24 only when its site config says integrations_live: a copy of a site never does"""
+
+	def test_off_unless_set(self):
+		with patch.dict(frappe.conf, clear=False):
+			frappe.conf.pop("integrations_live", None)
+			self.assertFalse(dhl24_client.is_live())
+		with live_switch(False):
+			self.assertFalse(dhl24_client.is_live())
+		with live_switch():
+			self.assertTrue(dhl24_client.is_live())
+
+	def test_no_client_and_no_request_when_off(self):
+		with patch.dict(dhl24_client._soap_clients, clear=True), live_switch(False):
+			# Refused before the WSDL is read, which would be a request too
+			with patch.object(dhl24_client, "get_soap_client") as get_soap_client:
+				with self.assertRaisesRegex(DHL24OfflineError, "integrations_live"):
+					DHL24Client(FakeSettings(username="_Test user"))
+			get_soap_client.assert_not_called()
+
+	def test_a_client_made_before_the_switch_went_off_sends_nothing(self):
+		soap = patch.object(dhl24_client, "get_soap_client")
+		with soap as get_soap_client, live_switch():
+			client = DHL24Client(FakeSettings(username="_Test user"))
+		with live_switch(False), self.assertRaises(DHL24OfflineError):
+			client.get_my_shipments_count("2026-12-15", "2026-12-15")
+		get_soap_client.return_value.service.getMyShipmentsCount.assert_not_called()
