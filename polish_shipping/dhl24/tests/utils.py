@@ -60,6 +60,9 @@ def make_client(**results) -> MagicMock:
 		SimpleNamespace(id=order_id, result=True, error=None) for order_id in order_ids
 	]
 	client.get_pnp.return_value = make_pdf()
+	# No shipment of earlier bookings at DHL24
+	client.get_my_shipments.return_value = []
+	client.get_labels_data.return_value = []
 	for method, result in results.items():
 		getattr(client, method).side_effect = None
 		getattr(client, method).return_value = result

@@ -92,14 +92,7 @@ class DHL24Provider(ShippingProvider):
 		if not shipment_ids:
 			frappe.throw(_("DHL24 created no shipment, and gave no reason."), title=_("DHL24"))
 
-		return {
-			"shipment_id": shipment_ids[0],
-			# The shipment number is the number of its waybill
-			"awb_number": shipment_ids[0],
-			"carrier": CARRIER,
-			"carrier_service": PRODUCTS[product],
-			"shipment_amount": flt(service.get("total_price")),
-		}
+		return get_booking(shipment_ids[0], product, service.get("total_price"))
 
 	def get_shipper(self, context) -> dict:
 		address = request.address(context.pickup_address, get_pickup_name(context))
@@ -143,6 +136,18 @@ def get_dhl24_provider(service_provider: str | None) -> DHL24Provider | None:
 		return None
 	provider = get_provider(service_provider)
 	return provider if isinstance(provider, DHL24Provider) else None
+
+
+def get_booking(shipment_id: str, product: str, total_price: float | None) -> dict:
+	"""What erpnext_shipping keeps of a DHL24 shipment on its Shipment, as a provider's create_shipment returns it"""
+	return {
+		"shipment_id": shipment_id,
+		# The shipment number is the number of its waybill
+		"awb_number": shipment_id,
+		"carrier": CARRIER,
+		"carrier_service": PRODUCTS.get(product, product),
+		"shipment_amount": flt(total_price),
+	}
 
 
 def get_rate(client, shipment: dict, product: str, value_of_goods: float) -> dict:

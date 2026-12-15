@@ -17,6 +17,7 @@ from zeep.transports import Transport
 from polish_shipping.dhl24 import client as dhl24_client
 from polish_shipping.dhl24 import request
 from polish_shipping.dhl24.client import (
+	MY_SHIPMENTS_PAGE,
 	PRODUCTION_WSDL,
 	SANDBOX_WSDL,
 	DHL24Client,
@@ -240,6 +241,56 @@ class TestDHL24Client(UnitTestCase):
 	def test_shipments_count(self):
 		client = self.make_client(getMyShipmentsCount=[answer("getMyShipmentsCount", "3")])
 		self.assertEqual(client.get_my_shipments_count("2026-11-03", "2026-11-03"), 3)
+
+	def test_my_shipments_a_page_at_a_time(self):
+		def shipments(first: int, count: int) -> str:
+			return "".join(
+				f"<item><shipmentId>{number}</shipmentId><created>2026-11-03</created>"
+				"<receiver><postalCode>02-796</postalCode></receiver><orderStatus>Nowa</orderStatus></item>"
+				for number in range(first, first + count)
+			)
+
+		client = self.make_client(
+			getMyShipments=[
+				answer("getMyShipments", shipments(1, MY_SHIPMENTS_PAGE)),
+				answer("getMyShipments", shipments(MY_SHIPMENTS_PAGE + 1, 2)),
+			]
+		)
+
+		listed = client.get_my_shipments("2026-11-01", "2026-11-03")
+
+		self.assertEqual(
+			[item.shipmentId for item in listed], [str(n) for n in range(1, MY_SHIPMENTS_PAGE + 3)]
+		)
+		self.assertEqual(listed[0].receiver.postalCode, "02-796")
+		self.assertEqual(
+			[(text(body, "createdFrom"), text(body, "offset")) for _op, body in self.transport.requests],
+			[("2026-11-01", "0"), ("2026-11-01", str(MY_SHIPMENTS_PAGE))],
+		)
+
+	def test_labels_data_three_at_a_time(self):
+		def data(shipment_id: str) -> str:
+			return (
+				f"<item><shipmentId>{shipment_id}</shipmentId><reference>SHIP-{shipment_id}</reference>"
+				"<shipmentTime><shipmentDate>2026-11-04</shipmentDate></shipmentTime>"
+				"<service><product>AH</product></service></item>"
+			)
+
+		client = self.make_client(
+			getLabelsData=[
+				answer("getLabelsData", data("1") + data("2") + data("3")),
+				answer("getLabelsData", data("4")),
+			]
+		)
+
+		found = client.get_labels_data(["1", "2", "3", "4"])
+
+		self.assertEqual([item.reference for item in found], ["SHIP-1", "SHIP-2", "SHIP-3", "SHIP-4"])
+		self.assertEqual(found[0].shipmentTime.shipmentDate, "2026-11-04")
+		self.assertEqual(found[0].service.product, "AH")
+		self.assertEqual(
+			[len(body.findall("itemsToLabelData/item")) for _op, body in self.transport.requests], [3, 1]
+		)
 
 	def test_fault_is_a_dhl24_error(self):
 		client = self.make_client(

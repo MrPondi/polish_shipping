@@ -1,7 +1,7 @@
 """
 DHL24's sandbox (sandbox.dhl24.com.pl), for real, through the app's own code: DHL24 Settings checking the
 account, a price, and Shipments booked with the provider, their label and tracking, a courier booked for one,
-and the Shipments cancelled, which cancels the courier and deletes the DHL24 shipment. It is the sandbox, so
+a shipment found by its Shipment's name when the booking didn't save it, and the Shipments cancelled, which cancels the courier and deletes the DHL24 shipment. It is the sandbox, so
 nothing is sent; each shipment also says it is a test, and is deleted at the end, whatever the test did. What
 the tests make in Frappe, the settings included, is rolled back.
 
@@ -18,7 +18,7 @@ from erpnext_shipping.erpnext_shipping.providers import ShipmentContext
 from frappe.utils import getdate, today
 
 from polish_shipping.dhl24 import events
-from polish_shipping.dhl24.batch import get_shipment_args
+from polish_shipping.dhl24.batch import find_earlier_bookings, get_shipment_args
 from polish_shipping.dhl24.client import SANDBOX_WSDL, get_wsdl
 from polish_shipping.dhl24.courier import book_courier_for
 from polish_shipping.dhl24.provider import DHL24_ERRORS, PROVIDER, DHL24Provider
@@ -111,6 +111,10 @@ class TestDHL24Sandbox(LiveTestCase):
 				client.cancel_courier_booking(shipment.courier_booking.split(", "))
 			client.delete_shipments([shipment.shipment_id])
 
+	def delete_shipment_in_dhl24(self, shipment_id: str):
+		with suppress(*DHL24_ERRORS):
+			self.provider.get_client().delete_shipments([shipment_id])
+
 	def cancel(self, shipment):
 		"""Cancel the Shipment as its on_cancel does, which mustn't say that DHL24 kept anything"""
 		shipment.reload()
@@ -152,3 +156,18 @@ class TestDHL24Sandbox(LiveTestCase):
 		self.assertEqual(frappe.db.get_value("Shipment", shipment.name, "courier_booking"), booking)
 
 		self.cancel(shipment)
+
+	def test_a_shipment_a_booking_didnt_save_is_found_by_its_reference(self):
+		# DHL24 has the shipment, and the Shipment doesn't know it, as when a booking stops before saving
+		shipment = self.make_shipment()
+		booked = self.provider.create_shipment(
+			self.make_context(shipment), {"service_id": "AH", "total_price": 0}
+		)
+		self.addCleanup(self.delete_shipment_in_dhl24, booked["shipment_id"])
+
+		found = find_earlier_bookings([shipment.name])
+
+		self.assertEqual(list(found), [shipment.name])
+		self.assertEqual(str(found[shipment.name].shipmentId), booked["shipment_id"])
+		self.assertEqual(found[shipment.name].service.product, "AH")
+		self.assertEqual(str(found[shipment.name].shipmentTime.shipmentDate), self.pickup_date.isoformat())

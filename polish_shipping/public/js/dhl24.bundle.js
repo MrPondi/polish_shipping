@@ -204,6 +204,12 @@ function show_summary(summary) {
 	if (summary.booked.length) {
 		sections.push(`<p>${__("Booked")}</p>${list(summary.booked.map(link))}`);
 	}
+	if (summary.warnings && summary.warnings.length) {
+		const rows = summary.warnings.map(
+			(row) => `${link(row.shipment)}: ${escape(row.message)}`
+		);
+		sections.push(`<p>${__("Booked, but check")}</p>${list(rows)}`);
+	}
 	if (summary.failed.length) {
 		const rows = summary.failed.map((row) => `${link(row.shipment)}: ${escape(row.error)}`);
 		sections.push(`<p>${__("Not booked")}</p>${list(rows)}`);
