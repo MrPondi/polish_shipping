@@ -22,11 +22,11 @@ permissions:
 
 jobs:
   versions:
-    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@develop
+    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@version-16
 
   live:
     needs: versions
-    uses: MrPondi/woocommerce_conduit/.github/workflows/app-live.yml@develop
+    uses: MrPondi/woocommerce_conduit/.github/workflows/app-live.yml@version-16
     # The secrets of the environment "live" reach a reusable workflow only this way
     secrets: inherit
     with:

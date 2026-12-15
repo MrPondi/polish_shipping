@@ -1,12 +1,12 @@
 name: CI
 
 # The server tests (MrPondi/woocommerce_conduit's shared app-tests.yml, at the versions its versions.yml names). A push to
-# develop whose tests pass starts prestige_garden's Integration, given the secret INTEGRATION_TOKEN.
+# version-16 whose tests pass starts prestige_garden's Integration, given the secret INTEGRATION_TOKEN.
 
 on:
   push:
     branches:
-      - develop
+      - version-16
   pull_request:
 
 concurrency:
@@ -18,11 +18,11 @@ permissions:
 
 jobs:
   versions:
-    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@develop
+    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@version-16
 
   tests:
     needs: versions
-    uses: MrPondi/woocommerce_conduit/.github/workflows/app-tests.yml@develop
+    uses: MrPondi/woocommerce_conduit/.github/workflows/app-tests.yml@version-16
     with:
       versions: ${{ needs.versions.outputs.json }}
       app: polish_shipping
