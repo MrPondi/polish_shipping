@@ -13,7 +13,7 @@ frappe.ui.form.on("Shipment", {
 	},
 });
 
-// Who DHL24 will be told the parcel goes to: a gift's recipient, when the delivery Address has one
+// Who DHL24 will be told the parcel goes to: a gift's recipient, when its orders name one
 function show_dhl24_receiver(frm) {
 	if (
 		frm.is_new() ||
@@ -27,16 +27,30 @@ function show_dhl24_receiver(frm) {
 		.xcall("polish_shipping.dhl24.receiver.get_receiver_preview", { shipment: frm.doc.name })
 		.then((receiver) => {
 			if (!receiver) return;
+			if (receiver.error) {
+				frm.dashboard.add_comment(frappe.utils.escape_html(receiver.error), "red", true);
+				return;
+			}
+			const escape = frappe.utils.escape_html;
 			const who = [receiver.name, receiver.person !== receiver.name ? receiver.person : null]
 				.filter(Boolean)
-				.map(frappe.utils.escape_html)
+				.map((name) => escape(name))
 				.join(", ");
+			let phone = escape(receiver.phone || __("none"));
+			if (receiver.recipient && receiver.phone_from === "buyer") {
+				phone = receiver.recipient_phone
+					? __("{0}, the buyer's, as DHL24 doesn't take the recipient's {1}", [
+							phone,
+							escape(receiver.recipient_phone),
+					  ])
+					: __("{0}, the buyer's, as the recipient has none", [phone]);
+			}
 			const parts = [
 				receiver.recipient
 					? __("DHL24 label: the parcel recipient, {0}", [who])
 					: __("DHL24 label: {0}", [who]),
-				__("phone {0}", [frappe.utils.escape_html(receiver.phone || __("none"))]),
-				__("emails to {0}", [frappe.utils.escape_html(receiver.email || __("no one"))]),
+				__("phone {0}", [phone]),
+				__("emails to {0}", [escape(receiver.email || __("no one"))]),
 			];
 			frm.dashboard.add_comment(
 				parts.join("; "),

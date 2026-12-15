@@ -7,3 +7,4 @@
 polish_shipping.patches.add_dhl24_booking_attempt
 polish_shipping.patches.add_dhl24_tracking_stopped
 polish_shipping.patches.mark_unfinished_dhl24_bookings
+polish_shipping.patches.index_courier_booking

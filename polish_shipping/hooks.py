@@ -203,10 +203,11 @@ shipping_providers = {
 # Extend DocType Class
 # ------------------------------
 #
-# Specify custom mixins to extend the standard doctype controller.
-# extend_doctype_class = {
-# 	"Task": "polish_shipping.custom.task.CustomTaskMixin"
-# }
+# A Shipment's cancel locks the Shipments of its courier booking first, so that the last of them to be cancelled
+# is decided under the lock (dhl24/events.py)
+extend_doctype_class = {
+	"Shipment": "polish_shipping.dhl24.events.ShipmentCourierLock",
+}
 
 # Overriding Methods
 # ------------------------------

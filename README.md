@@ -27,7 +27,7 @@ Installing the app installs ERPNext Shipping with it.
 #### Setup
 
 1. Ask DHL for WebAPI access, through the contact form on [dhl24.com.pl](https://dhl24.com.pl/pl/pomoc-techniczna/bledy.html#contact) with the category "WebAPI - uzyskanie dostępu". DHL gives you a username (the WebAPI key) and a password, and your account has a SAP number, the customer number DHL bills.
-2. Let the site call DHL24: `bench --site <site> set-config integrations_live 1`. Without it the site calls no real service (see "A site that doesn't call DHL24" below).
+2. Let the site call DHL24: `bench --site <site> set-config integrations_live 1`, in the site's own `site_config.json`. Without it the site calls no real service (see "A site that doesn't call DHL24" below).
 3. Open **DHL24 Settings**, enter the username, password and SAP Number, and tick **Enabled**. Saving checks the username and password with DHL24. The app always books with DHL24's production: its sandbox is used only by the live tests (see Tests below), and no setting switches to it.
 4. Pick the services Shipments can be booked with: Domestic (AH), Premium, Domestic 09 and 12, and Evening Delivery.
 
@@ -54,7 +54,7 @@ Select rows, then use the Actions menu:
 - **Book** books the selected Shipments that aren't booked yet, with one service, in the background. The pickup date picked becomes the date of the DHL24 shipments and of the Shipments. With **Book a Courier**, one courier per pickup address comes for the selected Shipments that have none, in the hours given, and its number is kept on them. A summary then says what was booked, what wasn't and why, and opens the labels and DHL24's protocol of the day.
   A Shipment is saved as booked as soon as DHL24 answers with its number, before its Delivery Notes are given the parcel service. When that fails, the Shipment stays booked: the summary says so, and so does a comment on the Shipment, which names the Error Log. When a booking stops before DHL24's answer is saved (the server restarted, or DHL24 didn't answer in time), DHL24 may have the shipment all the same. So a booking saves on the Shipment that it started before it asks DHL24, and each DHL24 shipment carries its Shipment's name and a mark of the site as its reference. The next Book of a Shipment whose booking started and didn't end looks for it at DHL24, once no other booking of it is running, and keeps it instead of booking a second one, and says so. It keeps it only when it goes to the Shipment's postcode with as many parcels of the same weight, and keeps none when DHL24 has more than one: the summary names them, to delete the ones not wanted in DHL24 before booking again. A Shipment kept this way keeps DHL24's day: when that isn't the day of the courier booked with it, no courier is booked for it, and the summary says so.
   Two users can't book a Shipment twice at once: the second booking waits for the first, then finds the Shipment booked.
-  Bookings that stopped before the app saved that a booking started left no such mark. The patch `mark_unfinished_dhl24_bookings` gives one to every Shipment still To Book that was made in the 30 days before the migrate, so that its next Book looks for it at DHL24 first, by its name: the reference DHL24 shipments had then. The migrate doesn't call DHL24.
+  Bookings that stopped before the app saved that a booking started left no such mark. The patch `mark_unfinished_dhl24_bookings` gives one to every Shipment still To Book that was made in the 30 days before the migrate, so that its next Book looks for it at DHL24 first, by its name: the reference DHL24 shipments had then. The migrate doesn't call DHL24. Such a Shipment is booked from the DHL24 Shipment list only (ERPNext Shipping's own booking on the Shipment form refuses it, saying so), and DHL24 is asked of the shipments made since the day before the Shipment was.
 - **Book Courier** books one courier for Shipments booked with DHL24 that are picked up from the same address.
 - **Print Labels** opens the labels of the selected Shipments in one PDF.
 
@@ -67,11 +67,11 @@ What DHL24 needs of a Shipment:
 - Each parcel needs its length, width, height and weight. Parcels are packages, or pallets when the Shipment's Pallets field says Yes.
 - DHL24 takes at most 17 characters for a city. A longer one, such as "Grodzisk Mazowiecki", has to be shortened in the Address.
 
-Who the label names: the Customer, Supplier or Company the Shipment goes to, with its delivery Contact's name, phone and email. An order shipped to someone other than its buyer, a gift say, goes to its recipient instead: when woocommerce_conduit gave the Shipment's delivery Address a Contact flagged **Parcel Recipient** (`woocommerce_recipient`), the label has the recipient's name (or company), and their phone, or the buyer's when they have none; DHL24's emails go to the buyer, the Shipment's delivery Contact. When the Address has more than one, the Shipment's delivery Contact counts if it is one of them, else the latest. The form of a Shipment not yet booked says which name, phone and email DHL24 will get.
+Who the label names: the Customer, Supplier or Company the Shipment goes to, with its delivery Contact's name, phone and email. An order shipped to someone other than its buyer, a gift say, goes to its recipient instead: woocommerce_conduit links the recipient's Contact to the order's Sales Order, and so its Delivery Note, as **Parcel Recipient** (`woocommerce_recipient_contact`; a Delivery Note without the field is read through its Sales Orders). When the Shipment's Delivery Notes name one, the label has the recipient's name (or company), and their phone when DHL24 takes it (9 digits for Poland), else the buyer's; DHL24's emails go to the buyer, the Shipment's delivery Contact. Delivery Notes for different people (two recipients, or a recipient and the buyer) aren't booked together. The form of a Shipment not yet booked says which name, phone and email DHL24 will get, and why the phone is the buyer's.
 
 On a Shipment booked with DHL24, **Print Shipping Label** attaches its label, and **Update Tracking** fetches where the parcel is. ERPNext Shipping also updates tracking every day.
 
-Cancelling a Shipment booked with DHL24 deletes its DHL24 shipment. A courier booking is for all the parcels of a day at an address, and DHL24 deletes a shipment only when no courier is booked for it. So while other booked Shipments still have the cancelled one's courier, the courier stays, and so does the cancelled Shipment's DHL24 shipment: a comment on it says so, and its parcel isn't to be given to the courier. Cancelling the last of them cancels the courier, then deletes its DHL24 shipment and those of the Shipments cancelled before it. What DHL24 refuses, a courier or a shipment (a parcel already on its way, say), is logged in the Error Log and commented on its Shipment with DHL24's answer and the waybill, so that it can be deleted in DHL24, and the Shipment is cancelled all the same.
+Cancelling a Shipment booked with DHL24 deletes its DHL24 shipment. A courier booking is for all the parcels of a day at an address, and DHL24 deletes a shipment only when no courier is booked for it. So while other booked Shipments still have the cancelled one's courier, the courier stays, and so does the cancelled Shipment's DHL24 shipment: a comment on it says so, and its parcel isn't to be given to the courier. Cancelling the last of them cancels the courier, then deletes its DHL24 shipment and those of the Shipments cancelled before it. What DHL24 refuses, a courier or a shipment (a parcel already on its way, say), is logged in the Error Log and commented with DHL24's answer and the waybill on every Shipment whose DHL24 shipment stays, so that it can be deleted in DHL24, and the Shipment is cancelled all the same. A cancel first locks the Shipments of its courier, so that two of them cancelled at once are cancelled one after the other, and the second knows it is the last.
 
 #### Tracking
 
@@ -81,19 +81,19 @@ The status of a Shipment comes from the code of DHL24's latest event (getTrackAn
 | --- | --- |
 | Delivered | `DOR` delivered; `DOR_LOK` to the agreed address; `DOR_OTH` to another person; `DOR_OWL` collected at a DHL terminal; `DOR_POC` to a Postfiliale; `DOR_RDZ` to a family member; `DOR_SAS` to a neighbour; `PPDOR` collected at a DHL terminal; `SP_DOR` collected at a Parcelshop; any other `DOR_` code; or anyone DHL24 says received it |
 | Returned | `ZWN`, `ZWR` returned to the sender; `ZWR_AN` wrongly addressed; `ZWR_OP` refused by the receiver; `ZWR_ZB`, `ZWR_ZT` after two attempts and the time to collect it; any other `ZWR_` code |
-| Lost | DHL lists no code for a lost or damaged parcel: an event whose description says so ("zagin…", "uszkodz…", "lost", "damaged") |
+| Lost | none: DHL lists no code for a lost parcel. A lost or damaged parcel stays In Progress, with DHL24's words for the event in the tracking info. |
 | In Progress | every other code, such as `SP_ZWR` and `REZ` (to be returned), `AWI` (not delivered yet), `LP`, `SORT` and `LK` |
 
 The daily update stops asking DHL24 about a Shipment once it is Delivered or Returned (a Lost one can be found), and 30 days after its pickup date: then **DHL24 Tracking Stopped** shows the day on the Shipment. **Update Tracking** still asks DHL24.
 
 #### A site that doesn't call DHL24
 
-A site calls DHL24 only when its site config says `integrations_live: 1`, the switch every app of the bench checks, so that a site restored from a backup or copied doesn't book, cancel or track the shipments of the site it was copied from. Without it:
+A site calls DHL24 only when its own `site_config.json` says `integrations_live` is on (1, true, "yes" or "on", in any case; anything else, or nothing, is off), the switch the custom apps of the bench check (not ERPNext Shipping's own providers, SendCloud and LetMeShip). `common_site_config.json` doesn't count, so that a site restored from a backup or copied doesn't book, cancel or track the shipments of the site it was copied from. Without it:
 
 - **Book**, **Book Courier**, **Print Labels**, **Print PNP** and **Update Tracking** say that the site doesn't call DHL24, and do nothing.
-- Cancelling a Shipment cancels it here only, and a comment on it names the shipment and courier left in DHL24.
+- Cancelling a Shipment cancels it here only, and a comment on it, and on the Shipments cancelled before it whose shipments waited for its courier, names the shipment and courier left in DHL24.
 - Saving DHL24 Settings doesn't check the username and password, and says so.
-- ERPNext Shipping's daily tracking update skips DHL24's Shipments, saying so once a run in the app's log (`logs/polish_shipping.log`).
+- ERPNext Shipping's daily tracking update skips DHL24's Shipments, with one warning a run in the app's log (`logs/polish_shipping.log`), whatever level the site logs at.
 
 #### What DHL24 doesn't do here yet
 

@@ -14,6 +14,9 @@ def get_custom_fields():
 				"no_copy": 1,
 				"translatable": 0,
 				"depends_on": "courier_booking",
+				# The Shipments of a booking are locked by it when one is cancelled (dhl24/events.py): indexed, a
+				# lock takes only theirs
+				"search_index": 1,
 				"insert_after": "awb_number",
 				# Removed with the app
 				"module": "Polish Shipping",

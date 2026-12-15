@@ -3,8 +3,9 @@ from unittest.mock import patch
 
 import frappe
 
+from polish_shipping.dhl24 import events
 from polish_shipping.dhl24.client import DHL24Error
-from polish_shipping.dhl24.events import delete_cancelled_shipment
+from polish_shipping.dhl24.events import ShipmentCourierLock, delete_cancelled_shipment
 from polish_shipping.dhl24.tests.utils import DHL24TestCase, live_switch, make_shipment
 
 
@@ -104,6 +105,38 @@ class TestDeleteCancelledShipment(DHL24TestCase):
 		for text in ("ORDER-1", "Kurier w drodze", "90000000001", "_Test Log"):
 			self.assertIn(text, comment)
 
+	def test_a_courier_dhl24_keeps_at_the_last_cancel_is_told_to_every_shipment_left_on_it(self):
+		first = make_booked_shipment("1", courier_booking="ORDER-1")
+		last = make_booked_shipment("2", courier_booking="ORDER-1")
+		cancel(first)
+		self.client.cancel_courier_booking.side_effect = None
+		self.client.cancel_courier_booking.return_value = refused("ORDER-1")
+
+		cancel(last)
+
+		self.client.delete_shipments.assert_not_called()
+		self.assertEqual(
+			[call.kwargs["reference_name"] for call in self.log_error.call_args_list], [last.name, first.name]
+		)
+		# The first was told its shipment goes with the last; now it is told that it didn't
+		kept, refused_now = comments(first)[::-1]
+		self.assertIn("when the last of them is cancelled", kept)
+		for text in ("ORDER-1", "Kurier w drodze", last.name, "Waybill: 1"):
+			self.assertIn(text, refused_now)
+		self.assertTrue(any("Waybill: 2" in comment for comment in comments(last)))
+
+	def test_dhl24_unreachable_at_the_last_cancel_is_told_to_every_shipment_left_on_it(self):
+		first = make_booked_shipment("1", courier_booking="ORDER-1")
+		last = make_booked_shipment("2", courier_booking="ORDER-1")
+		cancel(first)
+		self.client.cancel_courier_booking.side_effect = DHL24Error("Serwis niedostępny")
+
+		cancel(last)
+
+		self.assertEqual(self.log_error.call_count, 2)
+		self.assertTrue(any("Serwis niedostępny" in comment for comment in comments(first)))
+		self.assertTrue(any("Serwis niedostępny" in comment for comment in comments(last)))
+
 	def test_a_shipment_dhl24_keeps_is_logged_and_commented_on_its_shipment(self):
 		first = make_booked_shipment("1", courier_booking="ORDER-1")
 		second = make_booked_shipment("2", courier_booking="ORDER-1")
@@ -145,8 +178,68 @@ class TestDeleteCancelledShipment(DHL24TestCase):
 		self.assertIn("90000000001", comment)
 		self.assertIn("ORDER-1", comment)
 
+	def test_the_last_cancel_on_a_site_that_doesnt_call_dhl24_tells_every_shipment_left_on_it(self):
+		first = make_booked_shipment("1", courier_booking="ORDER-1")
+		last = make_booked_shipment("2", courier_booking="ORDER-1")
+		cancel(first)
+
+		with live_switch(False):
+			cancel(last)
+
+		self.client.cancel_courier_booking.assert_not_called()
+		self.assertTrue(
+			any(last.name in comment and "integrations_live" in comment for comment in comments(first))
+		)
+		self.assertTrue(any("integrations_live" in comment for comment in comments(last)))
+
 	def test_shipments_dhl24_didnt_book_are_left_alone(self):
 		delete_cancelled_shipment(make_shipment(service_provider="SendCloud", shipment_id="1"))
 		delete_cancelled_shipment(make_shipment())
 
 		self.client.delete_shipments.assert_not_called()
+
+
+class TestCourierLock(DHL24TestCase):
+	"""Two Shipments of one courier cancelled at once: the last is decided under a lock"""
+
+	def test_shipment_cancels_take_the_lock_before_frappe_locks_the_shipment(self):
+		shipment = make_booked_shipment("1", courier_booking="ORDER-1")
+		doc = frappe.get_doc("Shipment", shipment.name)
+		self.assertIsInstance(doc, ShipmentCourierLock)
+
+		order = []
+
+		def check_if_latest():
+			# Where Frappe locks the Shipment's row: the cancel goes no further here
+			order.append(("frappe", doc.name))
+			raise frappe.ValidationError
+
+		with (
+			patch.object(
+				events, "lock_courier_shipments", side_effect=lambda name: order.append(("lock", name))
+			),
+			patch.object(type(doc), "check_if_latest", side_effect=check_if_latest),
+		):
+			self.assertRaises(frappe.ValidationError, doc.cancel)
+
+		self.assertEqual(order, [("lock", doc.name), ("frappe", doc.name)])
+
+	def test_the_lock_takes_the_shipments_of_the_courier_in_order(self):
+		make_booked_shipment("1", courier_booking="ORDER-1")
+		second = make_booked_shipment("2", courier_booking="ORDER-1")
+		make_booked_shipment("3", courier_booking="ORDER-2")
+
+		with patch.object(frappe.db, "get_values", wraps=frappe.db.get_values) as get_values:
+			events.lock_courier_shipments(second.name)
+			events.lock_courier_shipments(make_booked_shipment("4").name)
+
+		# frappe.db.get_value reads through get_values too, without a lock
+		[call] = [call for call in get_values.call_args_list if call.kwargs.get("for_update")]
+		self.assertEqual(call.args[1], {"courier_booking": "ORDER-1"})
+		self.assertEqual((call.kwargs["for_update"], call.kwargs["order_by"]), (True, "name asc"))
+
+	def test_the_cancel_reads_the_others_with_a_lock(self):
+		cancelled = make_booked_shipment("1", courier_booking="ORDER-1")
+		with patch.object(frappe.db, "get_values", wraps=frappe.db.get_values) as get_values:
+			self.assertEqual(events.get_courier_shipments(cancelled), [])
+		self.assertTrue(get_values.call_args.kwargs["for_update"])

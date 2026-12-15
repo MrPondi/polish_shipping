@@ -3,7 +3,7 @@ DHL24, the WebAPI of DHL Parcel Poland (https://dhl24.com.pl), as a shipping pro
 """
 
 import hashlib
-import re
+import logging
 
 import frappe
 from erpnext_shipping.erpnext_shipping.providers import (
@@ -59,9 +59,10 @@ RETURNED_CODES = {
 }
 # Codes DHL adds later to these two, as it did with the DOR_ and ZWR_ ones
 DELIVERED_PREFIX, RETURNED_PREFIX = "DOR_", "ZWR_"
-# DHL's list has no code for a lost or damaged shipment: such an event is told by its description, which DHL24 gives
-# in Polish ("Przesyłka zaginęła", "Przesyłka uszkodzona"). It is Lost until a later event says otherwise.
-LOST_WORDS = re.compile(r"zagin|uszkodz|\blost\b|\bdamaged?\b", re.IGNORECASE)
+# DHL's list has no code that says a shipment is lost for good. One DHL adds joins this set; until then a lost or
+# damaged parcel is In Progress, with DHL24's description of the event in the Shipment's tracking info. Words in a
+# description aren't taken for a status: "damaged packaging, in transit" isn't a lost parcel.
+LOST_CODES: set[str] = set()
 
 # Tracking statuses after which the daily update stops asking DHL24. Lost isn't one: a lost parcel can be found.
 FINAL_STATUSES = ("Delivered", "Returned")
@@ -232,13 +233,18 @@ def check_live():
 
 
 def log_offline_skip(what: str):
-	"""Say in the app's log, once per job, that a job skipped DHL24 as the site doesn't call it"""
-	if frappe.flags.dhl24_offline_logged:
+	"""
+	Say in the app's log, once per job and what it skipped, that a job skipped DHL24 as the site doesn't call it: a
+	warning, which the log keeps whatever level the site logs at
+	"""
+	skipped = frappe.flags.setdefault("dhl24_offline_skipped", set())
+	if what in skipped:
 		return
-	frappe.flags.dhl24_offline_logged = True
-	frappe.logger("polish_shipping").info(
-		f"DHL24 isn't called, as {LIVE_SWITCH} isn't set in the site config: {what} skipped"
-	)
+	skipped.add(what)
+	logger = frappe.logger("polish_shipping")
+	if not logger.isEnabledFor(logging.WARNING):
+		logger.setLevel(logging.WARNING)
+	logger.warning(f"{LIVE_SWITCH} is off on this site, so it doesn't call DHL24: skipped {what}")
 
 
 def tracking_stopped(shipment) -> bool:
@@ -356,7 +362,7 @@ def get_rate(client, shipment: dict, product: str, value_of_goods: float) -> dic
 def get_status(event, received_by: str | None) -> dict:
 	"""The tracking status of a shipment, from its latest event"""
 	info = (event.description if event else None) or ""
-	status = get_tracking_status(event.status if event else None, info, received_by)
+	status = get_tracking_status(event.status if event else None, received_by)
 
 	if received_by:
 		info = (
@@ -367,14 +373,14 @@ def get_status(event, received_by: str | None) -> dict:
 	return {"tracking_status": status, "tracking_status_info": info[:STATUS_INFO_LENGTH]}
 
 
-def get_tracking_status(code: str | None, description: str, received_by: str | None = None) -> str:
-	"""The Shipment's tracking status of a DHL24 event's code and description"""
+def get_tracking_status(code: str | None, received_by: str | None = None) -> str:
+	"""The Shipment's tracking status of a DHL24 event's code"""
 	code = (code or "").strip().upper()
 	if received_by or code in DELIVERED_CODES or code.startswith(DELIVERED_PREFIX):
 		return "Delivered"
 	if code in RETURNED_CODES or code.startswith(RETURNED_PREFIX):
 		return "Returned"
-	if LOST_WORDS.search(description or ""):
+	if code in LOST_CODES:
 		return "Lost"
 	return "In Progress"
 
