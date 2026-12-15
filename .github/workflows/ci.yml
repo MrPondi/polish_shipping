@@ -1,5 +1,8 @@
 name: CI
 
+# The server tests (MrPondi/woocommerce_conduit's shared app-tests.yml, at the versions its versions.yml names). A push to
+# develop whose tests pass starts prestige_garden's Integration, given the secret INTEGRATION_TOKEN.
+
 on:
   push:
     branches:
@@ -7,90 +10,24 @@ on:
   pull_request:
 
 concurrency:
-  group: develop-polish_shipping-${{ github.event.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
-env:
-  # erpnext_shipping with the shipping_providers hook, which the providers of this app register with
-  ERPNEXT_SHIPPING_REPO: https://github.com/MrPondi/erpnext-shipping
-  ERPNEXT_SHIPPING_BRANCH: develop
-
 jobs:
+  versions:
+    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@develop
+
   tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    name: Server
-
-    services:
-      mariadb:
-        image: mariadb:11.8
-        env:
-          MARIADB_ROOT_PASSWORD: root
-        ports:
-          - 3306:3306
-        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=5s --health-timeout=2s --health-retries=3
-
-    steps:
-      - name: Clone
-        uses: actions/checkout@v6
-
-      - name: Setup Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.14'
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          check-latest: true
-
-      - name: Add to Hosts
-        run: echo "127.0.0.1 test_site" | sudo tee -a /etc/hosts
-
-      - name: Cache pip
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/*requirements.txt', '**/pyproject.toml', '**/setup.py', '**/setup.cfg') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
-            ${{ runner.os }}-
-
-      - name: Get yarn cache directory path
-        id: yarn-cache-dir-path
-        run: echo "dir=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/cache@v5
-        id: yarn-cache
-        with:
-          path: ${{ steps.yarn-cache-dir-path.outputs.dir }}
-          key: ${{ runner.os }}-yarn-${{ hashFiles('**/yarn.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-yarn-
-
-      - name: Install
-        run: bash ${GITHUB_WORKSPACE}/.github/helper/install.sh
-
-      - name: Install polish_shipping
-        working-directory: /home/runner/frappe-bench
-        run: |
-          bench --site test_site install-app polish_shipping
-          bench build --app polish_shipping
-        env:
-          TYPE: server
-
-      - name: Run Tests
-        working-directory: /home/runner/frappe-bench
-        run: |
-          bench --site test_site set-config allow_tests true
-          bench --site test_site run-tests --app polish_shipping
-        env:
-          TYPE: server
-
-      - name: Show bench output
-        if: ${{ always() }}
-        run: cat ~/frappe-bench/bench_start.log || true
+    needs: versions
+    uses: MrPondi/woocommerce_conduit/.github/workflows/app-tests.yml@develop
+    with:
+      versions: ${{ needs.versions.outputs.json }}
+      app: polish_shipping
+      # erpnext_shipping with the shipping_providers hook, which the providers of this app register with
+      apps: |
+        erpnext_shipping https://github.com/MrPondi/erpnext-shipping develop
+    secrets:
+      INTEGRATION_TOKEN: ${{ secrets.INTEGRATION_TOKEN }}
