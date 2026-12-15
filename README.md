@@ -135,7 +135,7 @@ They build DHL24 Settings from these in the test's transaction, which is rolled 
 This app can use GitHub Actions for CI. The following workflows are configured:
 
 - CI: Installs ERPNext, ERPNext Shipping and this app, and runs the tests on every push to the `version-16` branch and on pull requests. ERPNext Shipping comes from the repository and branch set at the top of `.github/workflows/ci.yml`.
-- Live tests: `.github/workflows/live.yml`, a copy of CI that runs the tests with `LIVE_TESTS=1` and the secrets of the repository's GitHub Environment `live` (Settings, Environments), started by hand (Actions, Live tests, Run workflow), and weekly when `version-16` has commits since the last run, never on a push or a pull request. A failure doesn't block merging: it says DHL24's sandbox changed, or the account no longer works.
+- Live tests: `.github/workflows/live.yml`, a copy of CI that runs the tests with `LIVE_TESTS=1` and the secrets of the repository's GitHub Environment `live` (Settings, Environments), started by hand (Actions, Live tests, Run workflow), and monthly (rarely, as every DHL24 sandbox booking emails the account twice) when `version-16` has commits since the last run, never on a push or a pull request. A failure doesn't block merging: it says DHL24's sandbox changed, or the account no longer works.
 - Linters: Runs [Frappe Semgrep Rules](https://github.com/frappe/semgrep-rules) and [pip-audit](https://pypi.org/project/pip-audit/) on every pull request.
 
 ### License
