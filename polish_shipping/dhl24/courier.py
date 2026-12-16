@@ -1,12 +1,14 @@
 """Couriers DHL24 sends for the parcels of Shipments booked with it"""
 
+from collections.abc import Iterable
 from datetime import date
 
 import frappe
+from erpnext_shipping.erpnext_shipping.shipment_defaults import get_pickup_date, is_workday
 from frappe import _
 from frappe.utils import formatdate, get_time, getdate, today
 
-from polish_shipping.dhl24.provider import DHL24_ERRORS, check_live, get_dhl24_provider
+from polish_shipping.dhl24.provider import DHL24_ERRORS, SELF_DELIVERY, check_live, get_dhl24_provider
 from polish_shipping.dhl24.request import truncate
 
 # What DHL24 takes at most for the note to the courier
@@ -34,7 +36,7 @@ def book_courier(
 	if len({doc.pickup_address_name for doc in docs}) > 1:
 		frappe.throw(_("A courier picks parcels up at one address, and these Shipments have more than one."))
 
-	day = check_pickup_date(pickup_date)
+	day = check_pickup_date(pickup_date, {doc.pickup_company for doc in docs})
 	time_from, time_to = check_pickup_time(pickup_from, pickup_to)
 	check_live()
 	return book_courier_for(docs, day, time_from, time_to, additional_info)
@@ -80,12 +82,95 @@ def get_shipment(name: str):
 	return doc
 
 
-def check_pickup_date(pickup_date) -> date:
+@frappe.whitelist()
+def get_pickup(shipment: str) -> dict:
+	"""
+	The pickup day and hours the Book and Book Courier dialogs start with, from a Shipment: its own day, unless
+	parcels can't be picked up on it any more, when it is the first day they can be (get_first_pickup_date). Parcels
+	the shop takes to DHL itself wait for no courier, and can go today whatever the time.
+	"""
+	frappe.has_permission("Shipment", "read", doc=shipment, throw=True)
+	doc = frappe.db.get_value(
+		"Shipment",
+		shipment,
+		["pickup_date", "pickup_from", "pickup_to", "pickup_type", "pickup_company"],
+		as_dict=True,
+	)
+	day = getdate(doc.pickup_date) if doc.pickup_date else None
+	if doc.pickup_type == SELF_DELIVERY:
+		first = getdate(today())
+	else:
+		first = get_first_pickup_date(doc.pickup_company)
+	if first and (not day or day < first):
+		day = first
+	elif not first and day and day <= getdate(today()):
+		# No workday in the next two weeks: the user picks one
+		day = None
+	return {
+		"pickup_date": day.isoformat() if day else None,
+		"pickup_from": format_time(doc.pickup_from) if doc.pickup_from else "09:00",
+		"pickup_to": format_time(doc.pickup_to) if doc.pickup_to else "17:00",
+		"pickup_type": doc.pickup_type,
+	}
+
+
+def get_first_pickup_date(company: str | None = None) -> date | None:
+	"""
+	The first day parcels sent from a Company can be picked up: today, on a workday before the cut-off of
+	Shipping Settings, else the next workday, as ERPNext Shipping gives a new Shipment its pickup date
+	"""
+	return get_pickup_date(get_holiday_list(company))
+
+
+def get_holiday_list(company: str | None) -> str | None:
+	"""The Holiday List that says a Company's workdays, as ERPNext Shipping reads it"""
+	return frappe.get_cached_value("Company", company, "default_holiday_list") if company else None
+
+
+def check_pickup_date(pickup_date, companies: Iterable[str | None] = (None,)) -> date:
+	"""
+	The day parcels are sent, which can't be in the past, nor today once parcels can't be picked up today any
+	more: after the cut-off of Shipping Settings, or on a day that isn't a workday of the Companies they are sent
+	from (a pickup from a Customer or Supplier has no Company: Monday to Friday)
+	"""
+	day = check_not_past(pickup_date)
+	if day == getdate(today()):
+		for company in set(companies) or {None}:
+			check_same_day_pickup(day, get_holiday_list(company))
+	return day
+
+
+def check_not_past(pickup_date) -> date:
 	"""The day parcels are sent, which can't be in the past"""
 	day = getdate(pickup_date)
 	if day < getdate(today()):
 		frappe.throw(_("The pickup date, {0}, is in the past.").format(formatdate(day)))
 	return day
+
+
+def check_same_day_pickup(day: date, holiday_list: str | None):
+	"""Throw, saying why, when parcels can't be picked up today any more"""
+	first = get_pickup_date(holiday_list)
+	if first == day:
+		return
+
+	first_day = (
+		_("The first day they can be is {0}.").format(formatdate(first))
+		if first
+		else _("There is no workday in the next two weeks.")
+	)
+	cutoff = frappe.get_cached_doc("Shipping Settings").same_day_pickup_until
+	if not is_workday(day, holiday_list):
+		reason = _("Parcels aren't picked up today, as it isn't a workday.")
+	elif cutoff:
+		reason = _(
+			"Parcels can't be picked up today any more: Shipping Settings allow a same-day pickup only before {0}."
+		).format(format_time(cutoff))
+	else:
+		reason = _(
+			"Parcels can't be picked up on the day they are booked: Shipping Settings set no cut-off for it."
+		)
+	frappe.throw(f"{reason} {first_day}", title=_("Pickup Date"))
 
 
 def check_pickup_time(pickup_from, pickup_to) -> tuple[str, str]:

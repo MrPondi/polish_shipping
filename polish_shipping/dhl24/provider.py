@@ -64,6 +64,9 @@ DELIVERED_PREFIX, RETURNED_PREFIX = "DOR_", "ZWR_"
 # description aren't taken for a status: "damaged packaging, in transit" isn't a lost parcel.
 LOST_CODES: set[str] = set()
 
+# The pickup type of parcels the sender takes to DHL itself, for which no courier comes
+SELF_DELIVERY = "Self delivery"
+
 # Tracking statuses after which the daily update stops asking DHL24. Lost isn't one: a lost parcel can be found.
 FINAL_STATUSES = ("Delivered", "Returned")
 # The daily update stops asking DHL24 this many days after a Shipment's pickup date, and says so on it

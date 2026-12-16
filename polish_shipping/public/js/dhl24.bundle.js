@@ -12,21 +12,14 @@ const labels_url = (shipments) =>
 const pnp_url = (date) =>
 	`/api/method/polish_shipping.dhl24.batch.download_pnp?date=${encodeURIComponent(date)}`;
 
-// The pickup day and hours of the first Shipment, as the dialogs start with them
+// The pickup day and hours of the first Shipment, as the dialogs start with them: its own day, or the first day
+// parcels can be picked up (today only on a workday before the cut-off of Shipping Settings) when that is later
 async function get_pickup(shipment) {
-	const { message } = await frappe.db.get_value("Shipment", shipment, [
-		"pickup_date",
-		"pickup_from",
-		"pickup_to",
-		"pickup_type",
-	]);
-	const today = frappe.datetime.get_today();
-	return {
-		pickup_date: message.pickup_date > today ? message.pickup_date : today,
-		pickup_from: message.pickup_from || "09:00",
-		pickup_to: message.pickup_to || "17:00",
-		pickup_type: message.pickup_type,
-	};
+	const { message } = await frappe.call({
+		method: "polish_shipping.dhl24.courier.get_pickup",
+		args: { shipment },
+	});
+	return message;
 }
 
 function courier_fields(pickup, depends_on) {
