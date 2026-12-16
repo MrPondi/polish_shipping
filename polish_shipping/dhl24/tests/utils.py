@@ -13,7 +13,7 @@ from pypdf import PdfWriter
 
 from polish_shipping.dhl24 import client as dhl24_client
 from polish_shipping.dhl24.client import LIVE_SWITCH, DHL24Client
-from polish_shipping.dhl24.provider import DHL24Provider
+from polish_shipping.dhl24.provider import ATTEMPT_FIELD, DHL24Provider, booking_reference
 from polish_shipping.install import make_parcel_service
 
 SETTINGS = {
@@ -173,6 +173,46 @@ def make_shipment(docstatus: int = 1, parcels: list[dict] | None = None, **value
 	if docstatus:
 		shipment.db_set("docstatus", docstatus)
 	return shipment
+
+
+def listed(shipment_id: str, postcode: str | None, status: str = "Nowa") -> SimpleNamespace:
+	"""A shipment of getMyShipments (ShipmentBasicData)"""
+	return SimpleNamespace(
+		shipmentId=shipment_id,
+		created=today(),
+		receiver=SimpleNamespace(postalCode=postcode),
+		orderStatus=status,
+	)
+
+
+def labels_data(
+	shipment_id: str,
+	shipment: str,
+	shipment_date: str,
+	product: str = "AH",
+	postcode: str = "00-001",
+	weights: tuple = (2.0,),
+	reference: str | None = None,
+) -> SimpleNamespace:
+	"""
+	A shipment of getLabelsData (ItemToLabelDataResponse), made for a Shipment of this site, to make_shipment's
+	address and parcel: a piece of 2 kg
+	"""
+	return SimpleNamespace(
+		shipmentId=shipment_id,
+		reference=reference or booking_reference(shipment),
+		shipmentTime=SimpleNamespace(shipmentDate=shipment_date),
+		service=SimpleNamespace(product=product),
+		receiver=SimpleNamespace(postalCode=postcode),
+		pieceList=SimpleNamespace(
+			item=[SimpleNamespace(type="PACKAGE", weight=weight, quantity=1) for weight in weights]
+		),
+	)
+
+
+def leave_attempt(shipment, day: str | None = None):
+	"""What a booking that stopped before saving DHL24's answer leaves on the Shipment"""
+	shipment.db_set(ATTEMPT_FIELD, f"{day or today()} 09:00:00 _earlier", update_modified=False)
 
 
 class DHL24TestCase(IntegrationTestCase):

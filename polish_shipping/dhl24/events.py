@@ -2,8 +2,16 @@ import frappe
 from frappe import _
 from frappe.utils.data import get_link_to_form
 
+from polish_shipping.dhl24.batch import find_earlier_bookings
 from polish_shipping.dhl24.client import is_live
-from polish_shipping.dhl24.provider import DHL24_ERRORS, get_dhl24_provider
+from polish_shipping.dhl24.provider import (
+	ATTEMPT_FIELD,
+	DHL24_ERRORS,
+	LEGACY_ATTEMPT,
+	PROVIDER,
+	booking_reference,
+	get_dhl24_provider,
+)
 
 # The tracking status of a parcel that came back to the sender
 RETURNED = "Returned"
@@ -40,8 +48,14 @@ def delete_cancelled_shipment(doc, method=None):
 	stay; the cancel of the last of them cancels the courier, then deletes its shipment and those of the
 	Shipments cancelled before it. What DHL24 keeps, or isn't asked to delete, is commented on each Shipment it
 	belongs to with its number, and what DHL24 refused is logged too, so that no waybill is forgotten in DHL24.
+
+	A Shipment that isn't booked, but whose booking with DHL24 stopped before DHL24's answer was saved, may have
+	a DHL24 shipment all the same: it is looked for and deleted (delete_earlier_booking).
 	"""
-	if not doc.shipment_id or not (provider := get_dhl24_provider(doc.service_provider)):
+	if not doc.shipment_id:
+		delete_earlier_booking(doc)
+		return
+	if not (provider := get_dhl24_provider(doc.service_provider)):
 		return
 
 	booking = doc.get("courier_booking")
@@ -83,6 +97,131 @@ def delete_cancelled_shipment(doc, method=None):
 				).format(shipment.shipment_id),
 				with_traceback=True,
 			)
+
+
+def delete_earlier_booking(doc):
+	"""
+	Delete the DHL24 shipment that an earlier booking of a cancelled Shipment, one that isn't booked, may have
+	left: DHL24 created it, and the booking stopped before its answer was saved (it didn't answer in time, or
+	the worker stopped). Without this, an amendment of the Shipment, which has a reference of its own, would be
+	booked as a second DHL24 shipment. It never throws.
+
+	The shipment is found as the next Book finds one to keep (batch.find_earlier_bookings): created since the
+	booking started, on no Shipment of the site, carrying this Shipment's reference (its name and the site's
+	mark), to its postcode with its parcels. Only such a shipment is deleted. One that carries the reference but
+	goes elsewhere or has other parcels, or carries the Shipment's name alone (a booking from before the site's
+	mark, which another site's Shipment of the same name could have made), is named in a comment for a person
+	to check. When DHL24 can't be asked, a comment names the reference to look for in DHL24.
+	"""
+	# Read anew: a booking saves its attempt without changing the Shipment's modified time, so the cancelled
+	# document may not have it
+	if not (attempt := frappe.db.get_value("Shipment", doc.name, ATTEMPT_FIELD)):
+		return
+	references = get_references(doc.name, attempt)
+	look_for = _(" or ").join(references)
+
+	if not is_live():
+		message = _(
+			"Shipment {0} was cancelled on a site that doesn't call DHL24 (integrations_live is off). An earlier booking of it stopped before saving DHL24's answer, so DHL24 may have a shipment of it: look in DHL24 for reference {1}, and delete it."
+		).format(doc.name, look_for)
+		doc.add_comment("Comment", message)
+		frappe.msgprint(message, title=_("DHL24"), indicator="orange")
+		return
+
+	try:
+		found, others = find_earlier_bookings(frappe.get_doc("Shipment", doc.name))
+	except Exception as e:
+		report_earlier_booking(
+			doc,
+			_(
+				"An earlier booking of this Shipment stopped before saving DHL24's answer, and DHL24 couldn't say whether it has a shipment of it: {0}. Look in DHL24 for reference {1}, and delete it."
+			).format(get_message(e), look_for),
+			with_traceback=not isinstance(e, DHL24_ERRORS),
+		)
+		return
+
+	# Only a shipment with the site's mark is surely this Shipment's
+	own = [str(data.shipmentId) for data in found if data.reference == references[0]]
+	unsure = [str(data.shipmentId) for data in found + others if str(data.shipmentId) not in own]
+	if own:
+		delete_earlier_shipments(doc, own)
+	if unsure:
+		doc.add_comment(
+			"Comment",
+			_(
+				"DHL24 shipment {0} carries this Shipment's name as its reference, but may not be this Shipment's (it goes elsewhere, has other parcels, or has no mark of this site), so it isn't deleted. Check it in DHL24, and delete it there if it is this Shipment's."
+			).format(", ".join(unsure)),
+		)
+	if not own and not unsure:
+		doc.add_comment(
+			"Info",
+			_("DHL24 has no shipment that an earlier booking of this Shipment left (reference {0}).").format(
+				look_for
+			),
+		)
+
+
+def get_references(name: str, attempt: str) -> list[str]:
+	"""
+	The references a DHL24 shipment of a Shipment's booking attempt can carry: the Shipment's, and its name alone
+	for an attempt from before the reference had the site's mark
+	"""
+	references = [booking_reference(name)]
+	if str(attempt).endswith(LEGACY_ATTEMPT):
+		references.append(name)
+	return references
+
+
+def delete_earlier_shipments(doc, shipment_ids: list[str]):
+	"""Delete the DHL24 shipments an earlier booking of a cancelled Shipment left, saying so on it. It never throws."""
+	try:
+		results = get_dhl24_provider(PROVIDER).get_client().delete_shipments(shipment_ids)
+	except Exception as e:
+		report_earlier_booking(
+			doc,
+			_(
+				"DHL24 shipment {0}, which an earlier booking of this Shipment left before saving DHL24's answer, couldn't be deleted: {1}. Delete it in DHL24."
+			).format(", ".join(shipment_ids), get_message(e)),
+			with_traceback=not isinstance(e, DHL24_ERRORS),
+		)
+		return
+
+	by_id = {str(result.id): result for result in results if getattr(result, "id", None)}
+	if not by_id and len(results) == len(shipment_ids):
+		by_id = dict(zip(shipment_ids, results, strict=True))
+
+	for shipment_id in shipment_ids:
+		result = by_id.get(shipment_id)
+		if result and result.result:
+			message = _(
+				"DHL24 shipment {0}, which an earlier booking of this Shipment left before saving DHL24's answer, is deleted."
+			).format(shipment_id)
+			doc.add_comment("Info", message)
+			frappe.msgprint(message, indicator="green", alert=True)
+			continue
+		report_earlier_booking(
+			doc,
+			_(
+				"DHL24 kept shipment {0}, which an earlier booking of this Shipment left before saving DHL24's answer: {1}. Delete it in DHL24."
+			).format(shipment_id, (result.error if result else None) or _("no reason given")),
+		)
+
+
+def get_message(error: Exception) -> str:
+	"""What the user is told of an error: DHL24's words, or that it was unexpected (the traceback is logged)"""
+	return error.message if isinstance(error, DHL24_ERRORS) else _("an unexpected error")
+
+
+def report_earlier_booking(doc, message: str, with_traceback: bool = False):
+	"""What may be left in DHL24 of an earlier booking of a cancelled Shipment: logged, commented and shown"""
+	log = frappe.log_error(
+		title=f"DHL24 may keep a shipment of cancelled Shipment {doc.name}",
+		message=None if with_traceback else message,
+		reference_doctype="Shipment",
+		reference_name=doc.name,
+	)
+	doc.add_comment("Comment", _("{0} Error Log: {1}.").format(message, log.name if log else "-"))
+	alert(message)
 
 
 def get_courier_shipments(doc) -> list[frappe._dict]:

@@ -3,11 +3,21 @@ from unittest.mock import patch
 
 import frappe
 from erpnext_shipping.erpnext_shipping.shipping import set_tracking_data
+from frappe.utils import today
 
 from polish_shipping.dhl24 import events
 from polish_shipping.dhl24.client import DHL24Error
 from polish_shipping.dhl24.events import ShipmentCourierLock, delete_cancelled_shipment
-from polish_shipping.dhl24.tests.utils import DHL24TestCase, live_switch, make_shipment
+from polish_shipping.dhl24.provider import ATTEMPT_FIELD, booking_reference
+from polish_shipping.dhl24.tests.utils import (
+	DHL24TestCase,
+	labels_data,
+	leave_attempt,
+	listed,
+	live_switch,
+	make_shipment,
+)
+from polish_shipping.patches.mark_unfinished_dhl24_bookings import legacy_attempt
 
 
 def make_booked_shipment(shipment_id: str, **values):
@@ -198,6 +208,166 @@ class TestDeleteCancelledShipment(DHL24TestCase):
 		delete_cancelled_shipment(make_shipment())
 
 		self.client.delete_shipments.assert_not_called()
+		# Nor looked for at DHL24: no booking of it started
+		self.client.get_my_shipments.assert_not_called()
+
+
+def comments_of_type(shipment, comment_type: str) -> list[str]:
+	return frappe.get_all(
+		"Comment",
+		filters={
+			"reference_doctype": "Shipment",
+			"reference_name": shipment.name,
+			"comment_type": comment_type,
+		},
+		pluck="content",
+	)
+
+
+class TestDeleteEarlierBooking(DHL24TestCase):
+	"""The cancel of a Shipment that isn't booked, whose booking stopped before DHL24's answer was saved"""
+
+	def setUp(self):
+		super().setUp()
+		# A real Error Log outlives the test's rollback
+		patcher = patch.object(frappe, "log_error", return_value=frappe._dict(name="_Test Log"))
+		self.log_error = patcher.start()
+		self.addCleanup(patcher.stop)
+		self.day = today()
+		self.shipment = make_shipment()
+		leave_attempt(self.shipment)
+
+	def at_dhl24(self, *shipments):
+		"""DHL24 has these shipments (getLabelsData's items), listed by getMyShipments"""
+		self.client.get_my_shipments.return_value = [
+			listed(data.shipmentId, data.receiver.postalCode) for data in shipments
+		]
+		self.client.get_labels_data.return_value = list(shipments)
+
+	def test_the_shipment_an_earlier_booking_left_is_deleted(self):
+		self.at_dhl24(labels_data("90000000007", self.shipment.name, self.day))
+
+		cancel(self.shipment)
+
+		self.client.delete_shipments.assert_called_once_with(["90000000007"])
+		self.log_error.assert_not_called()
+		self.assertEqual(comments(self.shipment), [])
+		[info] = comments_of_type(self.shipment, "Info")
+		self.assertIn("90000000007", info)
+
+	def test_only_a_shipment_that_is_surely_this_shipments_is_deleted(self):
+		other = make_shipment(service_provider="DHL24", shipment_id="90000000005", status="Booked")
+		self.at_dhl24(
+			# Another Shipment's, though it carries this one's reference
+			labels_data("90000000005", self.shipment.name, self.day),
+			# Of another site on the DHL24 account, whose Shipment has the same name
+			labels_data(
+				"90000000006", self.shipment.name, self.day, reference=f"{self.shipment.name}/ffffff"
+			),
+			# Another Shipment's of this site
+			labels_data("90000000008", other.name, self.day),
+			# This Shipment's reference, to another postcode, or with other parcels
+			labels_data("90000000009", self.shipment.name, self.day, postcode="31-000"),
+			labels_data("90000000010", self.shipment.name, self.day, weights=(5.0,)),
+			# This Shipment's
+			labels_data("90000000007", self.shipment.name, self.day),
+		)
+		# getMyShipments gave no postcode of the one to another postcode, so getLabelsData is asked of it too
+		self.client.get_my_shipments.return_value[3].receiver.postalCode = None
+
+		cancel(self.shipment)
+
+		self.client.delete_shipments.assert_called_once_with(["90000000007"])
+		[comment] = comments(self.shipment)
+		for shipment_id in ("90000000009", "90000000010"):
+			self.assertIn(shipment_id, comment)
+		for shipment_id in ("90000000005", "90000000006", "90000000007", "90000000008"):
+			self.assertNotIn(shipment_id, comment)
+
+	def test_a_shipment_found_by_the_shipments_name_alone_isnt_deleted(self):
+		# A booking from before the reference had the site's mark: another site's Shipment could have the name
+		self.shipment.db_set(ATTEMPT_FIELD, legacy_attempt(self.shipment.creation), update_modified=False)
+		self.at_dhl24(labels_data("90000000007", self.shipment.name, self.day, reference=self.shipment.name))
+
+		cancel(self.shipment)
+
+		self.client.delete_shipments.assert_not_called()
+		[comment] = comments(self.shipment)
+		self.assertIn("90000000007", comment)
+
+	def test_nothing_at_dhl24_is_said(self):
+		cancel(self.shipment)
+
+		self.client.get_my_shipments.assert_called_once()
+		self.client.delete_shipments.assert_not_called()
+		self.assertEqual(comments(self.shipment), [])
+		[info] = comments_of_type(self.shipment, "Info")
+		self.assertIn(booking_reference(self.shipment.name), info)
+
+	def test_the_attempt_is_read_from_the_database(self):
+		# A booking saves its attempt without changing the modified time: a document read before has none
+		self.shipment.set(ATTEMPT_FIELD, None)
+		self.at_dhl24(labels_data("90000000007", self.shipment.name, self.day))
+
+		cancel(self.shipment)
+
+		self.client.delete_shipments.assert_called_once_with(["90000000007"])
+
+	def test_dhl24_that_cant_say_doesnt_stop_the_cancel_and_the_reference_is_commented(self):
+		for error in (DHL24Error("Serwis chwilowo niedostępny"), ConnectionError("DHL24 is down")):
+			with self.subTest(error=error):
+				self.log_error.reset_mock()
+				shipment = make_shipment()
+				leave_attempt(shipment)
+				self.client.get_my_shipments.side_effect = error
+
+				cancel(shipment)
+
+				self.client.delete_shipments.assert_not_called()
+				self.log_error.assert_called_once()
+				self.assertEqual(self.log_error.call_args.kwargs["reference_name"], shipment.name)
+				[comment] = comments(shipment)
+				self.assertIn(booking_reference(shipment.name), comment)
+				self.assertIn("_Test Log", comment)
+
+	def test_a_shipment_dhl24_keeps_or_cant_delete_is_logged_and_commented(self):
+		for side_effect in (refused("90000000007"), DHL24Error("Przesyłka w drodze")):
+			with self.subTest(side_effect=side_effect):
+				self.log_error.reset_mock()
+				shipment = make_shipment()
+				leave_attempt(shipment)
+				self.at_dhl24(labels_data("90000000007", shipment.name, self.day))
+				self.client.delete_shipments.side_effect = (
+					side_effect if isinstance(side_effect, Exception) else lambda ids, s=side_effect: s
+				)
+
+				cancel(shipment)
+
+				self.log_error.assert_called_once()
+				[comment] = comments(shipment)
+				self.assertIn("90000000007", comment)
+				self.assertEqual(comments_of_type(shipment, "Info"), [])
+
+	def test_a_site_that_doesnt_call_dhl24_comments_the_reference(self):
+		with live_switch(False):
+			cancel(self.shipment)
+
+		self.client.get_my_shipments.assert_not_called()
+		self.client.delete_shipments.assert_not_called()
+		[comment] = comments(self.shipment)
+		self.assertIn(booking_reference(self.shipment.name), comment)
+		self.assertIn("integrations_live", comment)
+
+	def test_a_real_cancel_isnt_stopped_when_dhl24_cant_be_asked(self):
+		self.client.get_my_shipments.side_effect = DHL24Error("Serwis chwilowo niedostępny")
+		self.shipment.reload()
+		self.shipment.flags.ignore_links = True
+
+		self.shipment.cancel()
+
+		self.assertEqual(frappe.db.get_value("Shipment", self.shipment.name, "docstatus"), 2)
+		self.client.get_my_shipments.assert_called_once()
+		self.assertIn(booking_reference(self.shipment.name), comments(self.shipment)[0])
 
 
 class TestCourierLock(DHL24TestCase):

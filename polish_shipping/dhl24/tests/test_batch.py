@@ -19,6 +19,9 @@ from polish_shipping.dhl24.courier import book_courier
 from polish_shipping.dhl24.provider import ATTEMPT_FIELD, booking_reference, get_site_mark
 from polish_shipping.dhl24.tests.utils import (
 	DHL24TestCase,
+	labels_data,
+	leave_attempt,
+	listed,
 	live_switch,
 	made_at,
 	make_address,
@@ -35,46 +38,6 @@ SAVEPOINT = "dhl24_job"
 
 # DHL24's answer for a shipment it doesn't have
 NO_SUCH_SHIPMENT = "Błędy walidacji przesyłki: Brak przesyłki o podanym numerze"
-
-
-def listed(shipment_id: str, postcode: str | None, status: str = "Nowa") -> SimpleNamespace:
-	"""A shipment of getMyShipments (ShipmentBasicData)"""
-	return SimpleNamespace(
-		shipmentId=shipment_id,
-		created=today(),
-		receiver=SimpleNamespace(postalCode=postcode),
-		orderStatus=status,
-	)
-
-
-def labels_data(
-	shipment_id: str,
-	shipment: str,
-	shipment_date: str,
-	product: str = "AH",
-	postcode: str = "00-001",
-	weights: tuple = (2.0,),
-	reference: str | None = None,
-) -> SimpleNamespace:
-	"""
-	A shipment of getLabelsData (ItemToLabelDataResponse), made for a Shipment of this site, to make_shipment's
-	address and parcel: a piece of 2 kg
-	"""
-	return SimpleNamespace(
-		shipmentId=shipment_id,
-		reference=reference or booking_reference(shipment),
-		shipmentTime=SimpleNamespace(shipmentDate=shipment_date),
-		service=SimpleNamespace(product=product),
-		receiver=SimpleNamespace(postalCode=postcode),
-		pieceList=SimpleNamespace(
-			item=[SimpleNamespace(type="PACKAGE", weight=weight, quantity=1) for weight in weights]
-		),
-	)
-
-
-def leave_attempt(shipment, day: str | None = None):
-	"""What a booking that stopped before saving DHL24's answer leaves on the Shipment"""
-	shipment.db_set(ATTEMPT_FIELD, f"{day or today()} 09:00:00 _earlier", update_modified=False)
 
 
 class TestBookShipments(DHL24TestCase):
