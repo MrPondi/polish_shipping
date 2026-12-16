@@ -8,9 +8,9 @@ from erpnext_shipping.erpnext_shipping.providers import get_provider_paths
 from frappe import _
 from frappe.model.document import Document
 from frappe.query_builder.functions import Sum
-from frappe.utils import cint, evaluate_filters, today
+from frappe.utils import cint, evaluate_filters, getdate, today
 
-from polish_shipping.dhl24.provider import get_dhl24_provider
+from polish_shipping.dhl24.provider import FINAL_STATUSES, get_dhl24_provider
 
 # The fields of the Shipments that the rows are made of
 SHIPMENT_FIELDS = [
@@ -31,7 +31,11 @@ SHIPMENT_FIELDS = [
 	"carrier_service",
 	"shipment_id",
 	"courier_booking",
+	"tracking_status",
 ]
+
+# The pickup type of parcels taken to DHL, for which no courier comes
+SELF_DELIVERY = "Self delivery"
 
 
 # The field and order at the end of an ORDER BY term
@@ -41,7 +45,7 @@ ORDER_BY = re.compile(r"`?(?P<field>\w+)`?\s*(?P<order>asc|desc)?\s*$", re.IGNOR
 class DHL24Shipment(Document):
 	"""
 	A Shipment as DHL24 books it: one that waits to be booked, or one booked with DHL24 that is to be picked
-	up yet. There are no records of these: they are read from the Shipments, which hold all there is.
+	up yet or has no courier. There are no records of these: they are read from the Shipments, which hold all there is.
 	"""
 
 	def load_from_db(self):
@@ -77,8 +81,8 @@ class DHL24Shipment(Document):
 
 def get_rows(name: str | None = None) -> list[frappe._dict]:
 	"""
-	The Shipments that wait to be booked, and those booked with DHL24 that are to be picked up yet, as rows.
-	Only the Shipments the user may read are among them.
+	The Shipments that wait to be booked, and those booked with DHL24 that are to be picked up yet or still need
+	a courier (is_awaiting_courier), as rows. Only the Shipments the user may read are among them.
 	"""
 	by_name = {"name": name} if name else {}
 	shipments = frappe.get_list(
@@ -89,18 +93,19 @@ def get_rows(name: str | None = None) -> list[frappe._dict]:
 	)
 
 	if providers := [name for name in get_provider_paths() if get_dhl24_provider(name)]:
-		shipments += frappe.get_list(
+		booked = frappe.get_list(
 			"Shipment",
-			filters={
-				"docstatus": 1,
-				"status": "Booked",
-				"service_provider": ["in", providers],
-				"pickup_date": [">=", today()],
-				**by_name,
-			},
+			filters={"docstatus": 1, "status": "Booked", "service_provider": ["in", providers], **by_name},
+			or_filters=[["pickup_date", ">=", today()], ["courier_booking", "is", "not set"]],
 			fields=SHIPMENT_FIELDS,
 			limit_page_length=0,
 		)
+		shipments += [
+			shipment
+			for shipment in booked
+			if (shipment.pickup_date and getdate(shipment.pickup_date) >= getdate(today()))
+			or is_awaiting_courier(shipment)
+		]
 
 	if not shipments:
 		return []
@@ -148,6 +153,19 @@ def get_rows(name: str | None = None) -> list[frappe._dict]:
 		)
 		for shipment in shipments
 	]
+
+
+def is_awaiting_courier(shipment) -> bool:
+	"""
+	Whether a Shipment booked with DHL24 still needs a courier, whatever its pickup date: none is booked for it,
+	its parcels aren't taken to DHL, and its parcel isn't delivered or returned. A courier DHL24 refused, or a
+	day that passed without one, leaves it so, and Book Courier of the list books one.
+	"""
+	return (
+		not shipment.courier_booking
+		and shipment.pickup_type != SELF_DELIVERY
+		and shipment.tracking_status not in FINAL_STATUSES
+	)
 
 
 def get_state(shipment) -> str:

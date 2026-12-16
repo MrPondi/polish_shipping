@@ -1,7 +1,7 @@
 {
  "actions": [],
  "creation": "2026-11-02 15:00:00.000000",
- "description": "The Shipments to book with DHL24, and those booked with it that are to be picked up yet. They are read from Shipments.",
+ "description": "The Shipments to book with DHL24, and those booked with it that are to be picked up yet or still need a courier. They are read from Shipments.",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -104,7 +104,7 @@
  "in_create": 1,
  "is_virtual": 1,
  "links": [],
- "modified": "2026-11-02 15:00:00.000000",
+ "modified": "2026-12-16 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Polish Shipping",
  "name": "DHL24 Shipment",

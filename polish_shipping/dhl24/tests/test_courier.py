@@ -1,9 +1,31 @@
+from unittest.mock import patch
+
 import frappe
 from frappe.utils import add_days, today
 
+from polish_shipping.dhl24 import courier
 from polish_shipping.dhl24.client import DHL24Error
-from polish_shipping.dhl24.courier import book_courier
-from polish_shipping.dhl24.tests.utils import DHL24TestCase, make_address, make_shipment
+from polish_shipping.dhl24.courier import book_courier, get_pickup
+from polish_shipping.dhl24.tests.utils import DHL24TestCase, made_at, make_address, make_shipment
+
+# A Tuesday, the day after it, and the Saturday of that week
+TUESDAY, WEDNESDAY, SATURDAY = "2026-11-10", "2026-11-11", "2026-11-14"
+
+
+def make_holiday_list(holidays: list[str]) -> str:
+	return (
+		frappe.get_doc(
+			{
+				"doctype": "Holiday List",
+				"holiday_list_name": f"_Test DHL24 {frappe.generate_hash(length=8)}",
+				"from_date": "2026-11-01",
+				"to_date": "2026-11-30",
+				"holidays": [{"holiday_date": day, "description": "_Test"} for day in holidays],
+			}
+		)
+		.insert()
+		.name
+	)
 
 
 class TestBookCourier(DHL24TestCase):
@@ -87,3 +109,63 @@ class TestBookCourier(DHL24TestCase):
 			frappe.ValidationError, book_courier, [shipment.name], self.tomorrow, "10:00", "14:00"
 		)
 		self.assertIsNone(frappe.db.get_value("Shipment", shipment.name, "courier_booking"))
+
+	def test_same_day_pickup_only_before_the_cut_off(self):
+		with self.change_settings("Shipping Settings", {"same_day_pickup_until": "12:00"}):
+			with made_at(f"{TUESDAY} 11:59"):
+				book_courier([self.make_booked_shipment("1").name], TUESDAY, "13:00", "16:00")
+				self.client.book_courier.assert_called_once()
+
+			with made_at(f"{TUESDAY} 12:00"):
+				name = self.make_booked_shipment("2").name
+				with self.assertRaisesRegex(frappe.ValidationError, "only before 12:00"):
+					book_courier([name], TUESDAY, "13:00", "16:00")
+				# A later day can be booked
+				book_courier([name], WEDNESDAY, "10:00", "14:00")
+			self.assertEqual(self.client.book_courier.call_count, 2)
+
+	def test_no_same_day_pickup_on_a_day_off(self):
+		with self.change_settings("Shipping Settings", {"same_day_pickup_until": "12:00"}):
+			name = self.make_booked_shipment("1").name
+			with made_at(f"{SATURDAY} 09:00"):
+				with self.assertRaisesRegex(frappe.ValidationError, "isn't a workday"):
+					book_courier([name], SATURDAY, "10:00", "14:00")
+
+			# A holiday of the Company's Holiday List
+			holiday_list = make_holiday_list([WEDNESDAY])
+			with (
+				patch.object(courier, "get_holiday_list", return_value=holiday_list),
+				made_at(f"{WEDNESDAY} 09:00"),
+			):
+				with self.assertRaisesRegex(frappe.ValidationError, "isn't a workday"):
+					book_courier([name], WEDNESDAY, "10:00", "14:00")
+		self.client.book_courier.assert_not_called()
+
+	def test_no_same_day_pickup_without_a_cut_off(self):
+		with self.change_settings("Shipping Settings", {"same_day_pickup_until": None}):
+			name = self.make_booked_shipment("1").name
+			with made_at(f"{TUESDAY} 08:00"):
+				with self.assertRaisesRegex(frappe.ValidationError, "no cut-off"):
+					book_courier([name], TUESDAY, "10:00", "14:00")
+		self.client.book_courier.assert_not_called()
+
+	def test_dialogs_start_with_the_first_day_parcels_can_be_picked_up(self):
+		def pickup_date(now: str, shipment_day: str) -> str:
+			with made_at(now):
+				return get_pickup(self.make_booked_shipment("1", pickup_date=shipment_day).name)[
+					"pickup_date"
+				]
+
+		with self.change_settings("Shipping Settings", {"same_day_pickup_until": "12:00"}):
+			# A day that passed, or today after the cut-off, gives the first day parcels can be picked up
+			self.assertEqual(pickup_date(f"{TUESDAY} 11:00", "2026-11-09"), TUESDAY)
+			self.assertEqual(pickup_date(f"{TUESDAY} 13:00", "2026-11-09"), WEDNESDAY)
+			self.assertEqual(pickup_date(f"{TUESDAY} 13:00", TUESDAY), WEDNESDAY)
+			self.assertEqual(pickup_date(f"{SATURDAY} 09:00", "2026-11-13"), "2026-11-16")
+			# A later day stays
+			self.assertEqual(pickup_date(f"{TUESDAY} 13:00", "2026-11-20"), "2026-11-20")
+
+		pickup = get_pickup(self.make_booked_shipment("2").name)
+		self.assertEqual(
+			(pickup["pickup_from"], pickup["pickup_to"], pickup["pickup_type"]), ("09:00", "17:00", "Pickup")
+		)

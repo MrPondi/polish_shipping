@@ -81,7 +81,8 @@ def book(
 	if product not in get_enabled_settings().get_products():
 		frappe.throw(_("{0} isn't one of the services of DHL24 Settings.").format(product))
 
-	day = check_pickup_date(pickup_date)
+	companies = frappe.get_all("Shipment", filters={"name": ["in", shipments]}, pluck="pickup_company")
+	day = check_pickup_date(pickup_date, companies)
 	courier = None
 	if cint(book_courier):
 		time_from, time_to = check_pickup_time(pickup_from, pickup_to)
@@ -152,12 +153,31 @@ def book_shipments(shipments: list[str], product: str, pickup_date: str, courier
 				summary["couriers"].append({"booking": booking, "shipments": names})
 			except Exception as e:
 				frappe.db.rollback()
-				summary["courier_errors"].append({"shipments": names, "error": get_error(e)})
+				error = get_error(e)
+				summary["courier_errors"].append({"shipments": names, "error": error})
+				comment_courier_refusal(docs, error)
 
 	# Committed before BOOKING_DONE, on which the list reloads
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 	frappe.publish_progress(100, title=_("DHL24"))
 	frappe.publish_realtime(BOOKING_DONE, summary, user=frappe.session.user)
+
+
+def comment_courier_refusal(docs: list, error: str):
+	"""
+	Say on each Shipment that no courier was booked for it, and why, as the summary is shown once: it stays in the
+	DHL24 Shipment list, where Book Courier books one. It never throws, as the user is told by the summary.
+	"""
+	message = _(
+		"Booked with DHL24, but no courier was booked for it: {0} Book one with Book Courier in the DHL24 Shipment list."
+	).format(error if error.endswith(".") else f"{error}.")
+	try:
+		for doc in docs:
+			doc.add_comment("Comment", message)
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+	except Exception:
+		with suppress(Exception):
+			frappe.db.rollback()
 
 
 def book_shipment(

@@ -20,6 +20,7 @@ from polish_shipping.dhl24.provider import ATTEMPT_FIELD, booking_reference, get
 from polish_shipping.dhl24.tests.utils import (
 	DHL24TestCase,
 	live_switch,
+	made_at,
 	make_address,
 	make_shipment,
 	set_settings,
@@ -216,6 +217,13 @@ class TestBookShipments(DHL24TestCase):
 		self.assertEqual(
 			summary["courier_errors"],
 			[{"shipments": [shipment.name], "error": "Kurier niedostępny w tych godzinach"}],
+		)
+		# Said on the Shipment too, as the summary is shown once
+		self.assertEqual(
+			self.get_comments(shipment.name, "Comment"),
+			[
+				"Booked with DHL24, but no courier was booked for it: Kurier niedostępny w tych godzinach. Book one with Book Courier in the DHL24 Shipment list."
+			],
 		)
 
 	def test_a_shipment_dhl24_refuses_doesnt_stop_the_others(self):
@@ -716,6 +724,21 @@ class TestBookRequest(DHL24TestCase):
 			set_settings(enabled=0)
 			self.assertRaises(frappe.ValidationError, book, self.shipments, "AH", self.tomorrow, 0)
 		enqueue.assert_not_called()
+
+	def test_same_day_pickup_only_before_the_cut_off(self):
+		with (
+			self.change_settings("Shipping Settings", {"same_day_pickup_until": "12:00"}),
+			patch("frappe.enqueue") as enqueue,
+		):
+			with made_at("2026-11-10 11:00"):
+				book(self.shipments, "AH", "2026-11-10", 0)
+				self.assertEqual(enqueue.call_args.kwargs["pickup_date"], "2026-11-10")
+
+			enqueue.reset_mock()
+			with made_at("2026-11-10 12:30"):
+				with self.assertRaisesRegex(frappe.ValidationError, "only before 12:00"):
+					book(self.shipments, "AH", "2026-11-10", 0)
+			enqueue.assert_not_called()
 
 	def test_a_site_that_doesnt_call_dhl24_books_nothing(self):
 		booked = make_shipment(service_provider="DHL24", shipment_id="90000000001", status="Booked")

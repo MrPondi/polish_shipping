@@ -39,7 +39,7 @@ class TestDHL24Shipment(DHL24TestCase):
 			make_shipment(docstatus=0),
 			make_shipment(docstatus=2),
 			make_shipment(service_provider="SendCloud", shipment_id="3", status="Booked"),
-			booked("4", pickup_date=add_days(today(), -1)),
+			booked("4", pickup_date=add_days(today(), -1), courier_booking="ORDER-0"),
 		]
 		self.names = [shipment.name for shipment in [to_book, awaiting_courier, with_courier, *left_out]]
 
@@ -60,6 +60,24 @@ class TestDHL24Shipment(DHL24TestCase):
 		self.assertEqual(
 			(rows[with_courier.name].shipment_id, rows[with_courier.name].courier_booking), ("2", "ORDER-1")
 		)
+
+	def test_booked_shipments_without_a_courier_stay_whatever_their_day(self):
+		yesterday = add_days(today(), -1)
+		awaiting_courier = booked("1", pickup_date=yesterday)
+		left_out = [
+			booked("2", pickup_date=yesterday, courier_booking="ORDER-1"),
+			# Taken to DHL, which no courier comes for
+			booked("3", pickup_date=yesterday, pickup_type="Self delivery"),
+			# Gone already
+			booked("4", pickup_date=yesterday, tracking_status="Delivered"),
+			booked("5", pickup_date=yesterday, tracking_status="Returned"),
+		]
+		self.names = [shipment.name for shipment in [awaiting_courier, *left_out]]
+
+		rows = DHL24Shipment.get_list(filters=[["name", "in", self.names]], page_length=0)
+
+		self.assertEqual([(row.name, row.state) for row in rows], [(awaiting_courier.name, "Booked")])
+		self.assertEqual(frappe.get_doc("DHL24 Shipment", awaiting_courier.name).state, "Booked")
 
 	def test_filters_sorting_and_paging(self):
 		later = make_shipment(pickup_date=add_days(today(), 3))

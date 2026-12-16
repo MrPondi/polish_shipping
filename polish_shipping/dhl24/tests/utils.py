@@ -1,12 +1,14 @@
 """What the DHL24 tests share: their settings, parties and Shipments, and a DHL24 that answers from memory"""
 
+from contextlib import contextmanager
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import frappe
+from erpnext_shipping.erpnext_shipping import shipment_defaults
 from frappe.tests import IntegrationTestCase
-from frappe.utils import add_days, today
+from frappe.utils import add_days, get_datetime, today
 from pypdf import PdfWriter
 
 from polish_shipping.dhl24 import client as dhl24_client
@@ -41,6 +43,19 @@ def set_settings(**values):
 def live_switch(on: bool = True):
 	"""The site's own config with integrations_live on or off, for a test: a patcher, which restores it"""
 	return patch.object(dhl24_client, "get_own_site_config", return_value={LIVE_SWITCH: 1 if on else 0})
+
+
+@contextmanager
+def made_at(now: str):
+	"""The clock at a moment, as the pickup date rule reads it: ERPNext Shipping's and the courier's"""
+	from polish_shipping.dhl24 import courier
+
+	moment = get_datetime(now)
+	with (
+		patch.object(shipment_defaults, "now_datetime", return_value=moment),
+		patch.object(courier, "today", return_value=moment.date().isoformat()),
+	):
+		yield
 
 
 def clear_settings_cache():
