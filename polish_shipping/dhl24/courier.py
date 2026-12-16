@@ -8,7 +8,7 @@ from erpnext_shipping.erpnext_shipping.shipment_defaults import get_pickup_date,
 from frappe import _
 from frappe.utils import formatdate, get_time, getdate, today
 
-from polish_shipping.dhl24.provider import DHL24_ERRORS, check_live, get_dhl24_provider
+from polish_shipping.dhl24.provider import DHL24_ERRORS, SELF_DELIVERY, check_live, get_dhl24_provider
 from polish_shipping.dhl24.request import truncate
 
 # What DHL24 takes at most for the note to the courier
@@ -86,7 +86,8 @@ def get_shipment(name: str):
 def get_pickup(shipment: str) -> dict:
 	"""
 	The pickup day and hours the Book and Book Courier dialogs start with, from a Shipment: its own day, unless
-	parcels can't be picked up on it any more, when it is the first day they can be (get_first_pickup_date)
+	parcels can't be picked up on it any more, when it is the first day they can be (get_first_pickup_date). Parcels
+	the shop takes to DHL itself wait for no courier, and can go today whatever the time.
 	"""
 	frappe.has_permission("Shipment", "read", doc=shipment, throw=True)
 	doc = frappe.db.get_value(
@@ -96,7 +97,10 @@ def get_pickup(shipment: str) -> dict:
 		as_dict=True,
 	)
 	day = getdate(doc.pickup_date) if doc.pickup_date else None
-	first = get_first_pickup_date(doc.pickup_company)
+	if doc.pickup_type == SELF_DELIVERY:
+		first = getdate(today())
+	else:
+		first = get_first_pickup_date(doc.pickup_company)
 	if first and (not day or day < first):
 		day = first
 	elif not first and day and day <= getdate(today()):
@@ -129,12 +133,18 @@ def check_pickup_date(pickup_date, companies: Iterable[str | None] = (None,)) ->
 	more: after the cut-off of Shipping Settings, or on a day that isn't a workday of the Companies they are sent
 	from (a pickup from a Customer or Supplier has no Company: Monday to Friday)
 	"""
-	day = getdate(pickup_date)
-	if day < getdate(today()):
-		frappe.throw(_("The pickup date, {0}, is in the past.").format(formatdate(day)))
+	day = check_not_past(pickup_date)
 	if day == getdate(today()):
 		for company in set(companies) or {None}:
 			check_same_day_pickup(day, get_holiday_list(company))
+	return day
+
+
+def check_not_past(pickup_date) -> date:
+	"""The day parcels are sent, which can't be in the past"""
+	day = getdate(pickup_date)
+	if day < getdate(today()):
+		frappe.throw(_("The pickup date, {0}, is in the past.").format(formatdate(day)))
 	return day
 
 

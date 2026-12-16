@@ -15,12 +15,18 @@ from frappe.utils.data import get_link_to_form
 from pypdf import PdfWriter
 
 from polish_shipping.dhl24.client import DHL24Error, get_items
-from polish_shipping.dhl24.courier import book_courier_for, check_pickup_date, check_pickup_time
+from polish_shipping.dhl24.courier import (
+	book_courier_for,
+	check_not_past,
+	check_pickup_date,
+	check_pickup_time,
+)
 from polish_shipping.dhl24.provider import (
 	ATTEMPT_FIELD,
 	DHL24_ERRORS,
 	LEGACY_ATTEMPT,
 	PROVIDER,
+	SELF_DELIVERY,
 	booking_reference,
 	check_live,
 	get_booking,
@@ -81,8 +87,18 @@ def book(
 	if product not in get_enabled_settings().get_products():
 		frappe.throw(_("{0} isn't one of the services of DHL24 Settings.").format(product))
 
-	companies = frappe.get_all("Shipment", filters={"name": ["in", shipments]}, pluck="pickup_company")
-	day = check_pickup_date(pickup_date, companies)
+	# The same-day cut-off is for a courier to come: parcels the shop takes to DHL itself, with no courier booked,
+	# can go today whatever the time. With any other Shipment among them, it holds.
+	if strict := [
+		row.pickup_company
+		for row in frappe.get_all(
+			"Shipment", filters={"name": ["in", shipments]}, fields=["pickup_company", "pickup_type"]
+		)
+		if cint(book_courier) or row.pickup_type != SELF_DELIVERY
+	]:
+		day = check_pickup_date(pickup_date, strict)
+	else:
+		day = check_not_past(pickup_date)
 	courier = None
 	if cint(book_courier):
 		time_from, time_to = check_pickup_time(pickup_from, pickup_to)

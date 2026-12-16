@@ -164,6 +164,13 @@ class TestBookCourier(DHL24TestCase):
 			self.assertEqual(pickup_date(f"{SATURDAY} 09:00", "2026-11-13"), "2026-11-16")
 			# A later day stays
 			self.assertEqual(pickup_date(f"{TUESDAY} 13:00", "2026-11-20"), "2026-11-20")
+			# Parcels taken to DHL wait for no courier: today, whatever the time or day
+			for now in (f"{TUESDAY} 13:00", f"{SATURDAY} 09:00"):
+				with made_at(now):
+					shipment = self.make_booked_shipment(
+						"2", pickup_date="2026-11-09", pickup_type="Self delivery"
+					)
+					self.assertEqual(get_pickup(shipment.name)["pickup_date"], now[:10])
 
 		pickup = get_pickup(self.make_booked_shipment("2").name)
 		self.assertEqual(

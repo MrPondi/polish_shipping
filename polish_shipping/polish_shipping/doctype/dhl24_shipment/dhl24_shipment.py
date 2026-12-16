@@ -10,7 +10,7 @@ from frappe.model.document import Document
 from frappe.query_builder.functions import Sum
 from frappe.utils import cint, evaluate_filters, getdate, today
 
-from polish_shipping.dhl24.provider import FINAL_STATUSES, get_dhl24_provider
+from polish_shipping.dhl24.provider import FINAL_STATUSES, SELF_DELIVERY, get_dhl24_provider
 
 # The fields of the Shipments that the rows are made of
 SHIPMENT_FIELDS = [
@@ -33,9 +33,6 @@ SHIPMENT_FIELDS = [
 	"courier_booking",
 	"tracking_status",
 ]
-
-# The pickup type of parcels taken to DHL, for which no courier comes
-SELF_DELIVERY = "Self delivery"
 
 
 # The field and order at the end of an ORDER BY term

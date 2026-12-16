@@ -59,7 +59,7 @@ Select rows, then use the Actions menu:
 - **Book Courier** books one courier for Shipments booked with DHL24 that are picked up from the same address.
 - **Print Labels** opens the labels of the selected Shipments in one PDF.
 
-The pickup date of Book and Book Courier follows ERPNext Shipping's rule for a new Shipment's: parcels are picked up today only on a workday before **Same-Day Pickup Until** of Shipping Settings, else from the next workday on, workdays as the Holiday List of the pickup Company says (Monday to Friday without one). The dialogs start with the first selected Shipment's pickup date, or that first day when it is later, and Book and Book Courier refuse today once it can't be, saying why.
+The pickup date of Book and Book Courier follows ERPNext Shipping's rule for a new Shipment's: parcels are picked up today only on a workday before **Same-Day Pickup Until** of Shipping Settings, else from the next workday on, workdays as the Holiday List of the pickup Company says (Monday to Friday without one). The dialogs start with the first selected Shipment's pickup date, or that first day when it is later, and Book and Book Courier refuse today once it can't be, saying why. Parcels the shop takes to DHL itself (Pickup Type "Self delivery"), booked without a courier, wait for none: they can be booked for today whatever the time, and the Book dialog starts with today for them.
 
 **Print PNP** opens DHL24's protocol of the shipments sent on a day (Potwierdzenie Nadania Przesyłek), which the courier signs. Labels and protocols are fetched from DHL24 each time, not stored.
 

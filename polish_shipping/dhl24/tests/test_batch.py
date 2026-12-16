@@ -740,6 +740,28 @@ class TestBookRequest(DHL24TestCase):
 					book(self.shipments, "AH", "2026-11-10", 0)
 			enqueue.assert_not_called()
 
+	def test_parcels_taken_to_dhl_can_go_today_after_the_cut_off(self):
+		self_delivery = json.dumps([make_shipment(pickup_type="Self delivery").name])
+		with_pickup = json.dumps([*json.loads(self_delivery), *json.loads(self.shipments)])
+		with (
+			self.change_settings("Shipping Settings", {"same_day_pickup_until": "12:00"}),
+			patch("frappe.enqueue") as enqueue,
+			made_at("2026-11-10 12:30"),
+		):
+			book(self_delivery, "AH", "2026-11-10", 0)
+			self.assertEqual(enqueue.call_args.kwargs["pickup_date"], "2026-11-10")
+
+			enqueue.reset_mock()
+			cases = {
+				"with a courier": (self_delivery, "AH", "2026-11-10", 1, "13:00", "16:00"),
+				"with a Shipment a courier picks up": (with_pickup, "AH", "2026-11-10", 0),
+				"past day": (self_delivery, "AH", "2026-11-09", 0),
+			}
+			for case, args in cases.items():
+				with self.subTest(case=case):
+					self.assertRaises(frappe.ValidationError, book, *args)
+			enqueue.assert_not_called()
+
 	def test_a_site_that_doesnt_call_dhl24_books_nothing(self):
 		booked = make_shipment(service_provider="DHL24", shipment_id="90000000001", status="Booked")
 		with patch("frappe.enqueue") as enqueue, live_switch(False):
