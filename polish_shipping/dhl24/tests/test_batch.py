@@ -646,6 +646,21 @@ class TestBookShipments(DHL24TestCase):
 		self.assertEqual(len(courier_warnings), 1)
 		self.assertIn(other_day, courier_warnings[0])
 
+	def test_no_day_that_has_passed_is_offered_for_the_courier_of_a_shipment_taken(self):
+		taken = make_shipment(pickup_address_name=self.warehouse)
+		past_day = add_days(today(), -2)
+		leave_attempt(taken, past_day)
+		self.client.get_my_shipments.return_value = [listed("90000000007", "00-001")]
+		self.client.get_labels_data.return_value = [labels_data("90000000007", taken.name, past_day)]
+
+		book_shipments([taken.name], "AH", self.day, COURIER)
+
+		self.client.book_courier.assert_not_called()
+		self.assertIn(
+			"No courier was booked for it with the others: DHL24 has it sent on a day that has passed. Book its courier with Book Courier.",
+			[row["message"] for row in self.get_summary()["warnings"]],
+		)
+
 	def test_a_shipment_is_taken_without_its_price(self):
 		shipment = make_shipment()
 		leave_attempt(shipment)

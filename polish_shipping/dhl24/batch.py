@@ -152,12 +152,7 @@ def book_shipments(shipments: list[str], product: str, pickup_date: str, courier
 		groups, other_days = get_courier_groups(summary["labels"], pickup_date)
 		for doc in other_days:
 			summary["warnings"].append(
-				{
-					"shipment": doc.name,
-					"message": _(
-						"No courier was booked for it with the others: DHL24 has it sent on {0}, not on {1}. Book its courier for {0} with Book Courier."
-					).format(doc.pickup_date, pickup_date),
-				}
+				{"shipment": doc.name, "message": get_other_day_warning(doc, pickup_date)}
 			)
 		for docs in groups:
 			names = [doc.name for doc in docs]
@@ -177,6 +172,20 @@ def book_shipments(shipments: list[str], product: str, pickup_date: str, courier
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 	frappe.publish_progress(100, title=_("DHL24"))
 	frappe.publish_realtime(BOOKING_DONE, summary, user=frappe.session.user)
+
+
+def get_other_day_warning(doc, pickup_date: str) -> str:
+	"""
+	What the user is told of a Shipment that DHL24 has sent on another day than the courier's, which didn't come
+	for it. A day that has passed isn't offered: Book Courier starts with the first day a courier can come.
+	"""
+	if getdate(doc.pickup_date) < getdate(today()):
+		return _(
+			"No courier was booked for it with the others: DHL24 has it sent on a day that has passed. Book its courier with Book Courier."
+		)
+	return _(
+		"No courier was booked for it with the others: DHL24 has it sent on {0}, not on {1}. Book its courier for {0} with Book Courier."
+	).format(doc.pickup_date, pickup_date)
 
 
 def comment_courier_refusal(docs: list, error: str):
