@@ -1,8 +1,12 @@
 import frappe
 from frappe import _
+from frappe.utils.data import get_link_to_form
 
 from polish_shipping.dhl24.client import is_live
 from polish_shipping.dhl24.provider import DHL24_ERRORS, get_dhl24_provider
+
+# The tracking status of a parcel that came back to the sender
+RETURNED = "Returned"
 
 
 class ShipmentCourierLock:
@@ -188,3 +192,78 @@ def report_offline(doc, cancelled: list, booking: str | None):
 
 def alert(message: str):
 	frappe.msgprint(message, indicator="red", alert=True)
+
+
+def report_returned_parcel(doc, method=None):
+	"""
+	Say on the Sales Orders of a DHL24 Shipment's Delivery Notes that its parcel came back, when tracking first
+	turns it Returned: the goods are out of stock and the order delivered, and someone has to ship it again,
+	refund the customer, or book the goods back. A Delivery Note made without a Sales Order is told instead.
+	ERPNext Shipping writes the status with db_set, which runs on_change, after which the daily update stops
+	tracking the Shipment.
+	"""
+	if doc.tracking_status != RETURNED or not get_dhl24_provider(doc.service_provider):
+		return
+	before = doc.get_doc_before_save()
+	if not before or before.tracking_status == RETURNED:
+		return
+
+	delivery_notes = sorted({row.delivery_note for row in doc.shipment_delivery_note if row.delivery_note})
+	if not delivery_notes:
+		return
+
+	sales_orders = get_sales_orders(delivery_notes)
+	with_order = set().union(*sales_orders.values())
+	without_order = [name for name in delivery_notes if name not in with_order]
+	info = f" ({doc.tracking_status_info})" if doc.tracking_status_info else ""
+	shipment = get_link_to_form("Shipment", doc.name)
+
+	for sales_order in sorted(set(sales_orders)):
+		notes = ", ".join(
+			get_link_to_form("Delivery Note", name) for name in sorted(sales_orders[sales_order])
+		)
+		add_comment(
+			"Sales Order",
+			sales_order,
+			_(
+				"The DHL24 parcel of Shipment {0}, waybill {1}, came back to the sender{2}. Ship it again, refund the customer, or book the goods back into stock with a return of Delivery Note {3}."
+			).format(shipment, doc.awb_number or doc.shipment_id, info, notes),
+		)
+	for delivery_note in without_order:
+		add_comment(
+			"Delivery Note",
+			delivery_note,
+			_(
+				"The DHL24 parcel of Shipment {0}, waybill {1}, came back to the sender{2}. Ship it again, refund the customer, or book the goods back into stock with a return of this Delivery Note."
+			).format(shipment, doc.awb_number or doc.shipment_id, info),
+		)
+
+
+def get_sales_orders(delivery_notes: list[str]) -> dict[str, set[str]]:
+	"""The Sales Orders the Delivery Notes deliver, each with the ones of them that deliver it"""
+	rows = frappe.get_all(
+		"Delivery Note Item",
+		filters={
+			"parenttype": "Delivery Note",
+			"parent": ["in", delivery_notes],
+			"against_sales_order": ["is", "set"],
+		},
+		fields=["parent", "against_sales_order"],
+		distinct=True,
+	)
+	sales_orders = {}
+	for row in rows:
+		sales_orders.setdefault(row.against_sales_order, set()).add(row.parent)
+	return sales_orders
+
+
+def add_comment(doctype: str, name: str, text: str):
+	frappe.get_doc(
+		{
+			"doctype": "Comment",
+			"comment_type": "Comment",
+			"reference_doctype": doctype,
+			"reference_name": name,
+			"content": text,
+		}
+	).insert(ignore_permissions=True)

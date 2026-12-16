@@ -87,6 +87,8 @@ The status of a Shipment comes from the code of DHL24's latest event (getTrackAn
 | Lost | none: DHL lists no code for a lost parcel. A lost or damaged parcel stays In Progress, with DHL24's words for the event in the tracking info. |
 | In Progress | every other code, such as `SP_ZWR` and `REZ` (to be returned), `AWI` (not delivered yet), `LP`, `SORT` and `LK` |
 
+When tracking first finds a Shipment Returned, a comment on each Sales Order of its Delivery Notes (on a Delivery Note made without one, on the Delivery Note) says that its parcel came back, with DHL24's words for it: the goods are out of stock and the order delivered, so someone has to ship it again, refund the customer, or book the goods back with a return of the Delivery Note.
+
 The daily update stops asking DHL24 about a Shipment once it is Delivered or Returned (a Lost one can be found), and 30 days after its pickup date: then **DHL24 Tracking Stopped** shows the day on the Shipment. **Update Tracking** still asks DHL24.
 
 #### A site that doesn't call DHL24

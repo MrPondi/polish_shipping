@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import frappe
+from erpnext_shipping.erpnext_shipping.shipping import set_tracking_data
 
 from polish_shipping.dhl24 import events
 from polish_shipping.dhl24.client import DHL24Error
@@ -243,3 +244,106 @@ class TestCourierLock(DHL24TestCase):
 		with patch.object(frappe.db, "get_values", wraps=frappe.db.get_values) as get_values:
 			self.assertEqual(events.get_courier_shipments(cancelled), [])
 		self.assertTrue(get_values.call_args.kwargs["for_update"])
+
+
+def add_record(doctype: str, name: str):
+	"""A Sales Order or Delivery Note that is only there to be commented on, as a Comment's reference must exist"""
+	if not frappe.db.exists(doctype, name):
+		frappe.get_doc({"doctype": doctype, "name": name}).db_insert()
+
+
+def add_delivery_note_row(delivery_note: str, sales_order: str | None = None):
+	"""A row of a Delivery Note, which is all that is read of it: the Sales Order it delivers"""
+	add_record("Delivery Note", delivery_note)
+	if sales_order:
+		add_record("Sales Order", sales_order)
+	row = frappe.get_doc(
+		{
+			"doctype": "Delivery Note Item",
+			"parent": delivery_note,
+			"parenttype": "Delivery Note",
+			"parentfield": "items",
+			"item_code": "_Test DHL24 Item",
+			"against_sales_order": sales_order,
+		}
+	)
+	row.name = frappe.generate_hash(length=10)
+	row.db_insert()
+
+
+def comments_on(doctype: str, name: str) -> list[str]:
+	return frappe.get_all(
+		"Comment",
+		filters={"reference_doctype": doctype, "reference_name": name, "comment_type": "Comment"},
+		pluck="content",
+	)
+
+
+class TestReportReturnedParcel(DHL24TestCase):
+	def setUp(self):
+		super().setUp()
+		add_delivery_note_row("_Test DHL24 DN 1", "_Test DHL24 SO 1")
+		add_delivery_note_row("_Test DHL24 DN 1", "_Test DHL24 SO 1")
+		add_delivery_note_row("_Test DHL24 DN 2", "_Test DHL24 SO 1")
+		add_delivery_note_row("_Test DHL24 DN 3")
+		self.delivery_notes = [
+			{"delivery_note": name} for name in ("_Test DHL24 DN 1", "_Test DHL24 DN 2", "_Test DHL24 DN 3")
+		]
+
+	def set_status(self, shipment: str, status: str):
+		"""Write a tracking status as ERPNext Shipping's tracking update does, leaving the Delivery Notes alone"""
+		set_tracking_data(
+			shipment,
+			{"tracking_status": status, "tracking_status_info": "Odmowa przyjęcia"},
+			delivery_notes=[],
+		)
+
+	def test_registered_for_shipments(self):
+		self.assertIn(
+			"polish_shipping.dhl24.events.report_returned_parcel",
+			frappe.get_hooks("doc_events")["Shipment"]["on_change"],
+		)
+
+	def test_a_returned_parcel_is_said_on_its_sales_orders_once(self):
+		shipment = make_booked_shipment(
+			"90000000001", awb_number="90000000001", shipment_delivery_note=self.delivery_notes
+		).name
+
+		self.set_status(shipment, "In Progress")
+		self.assertEqual(comments_on("Sales Order", "_Test DHL24 SO 1"), [])
+
+		self.set_status(shipment, "Returned")
+
+		[comment] = comments_on("Sales Order", "_Test DHL24 SO 1")
+		for text in (
+			shipment,
+			"90000000001",
+			"came back",
+			"Odmowa przyjęcia",
+			"_Test DHL24 DN 1",
+			"_Test DHL24 DN 2",
+		):
+			self.assertIn(text, comment)
+		# A Delivery Note without a Sales Order is told itself
+		[comment] = comments_on("Delivery Note", "_Test DHL24 DN 3")
+		self.assertIn("came back", comment)
+		self.assertEqual(comments_on("Delivery Note", "_Test DHL24 DN 1"), [])
+
+		# Tracking it again says nothing more
+		self.set_status(shipment, "Returned")
+		self.assertEqual(len(comments_on("Sales Order", "_Test DHL24 SO 1")), 1)
+		self.assertEqual(len(comments_on("Delivery Note", "_Test DHL24 DN 3")), 1)
+
+	def test_other_shipments_are_left_alone(self):
+		delivered = make_booked_shipment("1", shipment_delivery_note=self.delivery_notes).name
+		self.set_status(delivered, "Delivered")
+		other_provider = make_shipment(
+			service_provider="SendCloud",
+			shipment_id="2",
+			status="Booked",
+			shipment_delivery_note=self.delivery_notes,
+		).name
+		self.set_status(other_provider, "Returned")
+
+		self.assertEqual(comments_on("Sales Order", "_Test DHL24 SO 1"), [])
+		self.assertEqual(comments_on("Delivery Note", "_Test DHL24 DN 3"), [])

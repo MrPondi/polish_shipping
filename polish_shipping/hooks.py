@@ -162,6 +162,8 @@ after_install = "polish_shipping.install.after_install"
 doc_events = {
 	"Shipment": {
 		"on_cancel": "polish_shipping.dhl24.events.delete_cancelled_shipment",
+		# A parcel tracking first finds Returned is said on its Sales Orders
+		"on_change": "polish_shipping.dhl24.events.report_returned_parcel",
 	},
 }
 
