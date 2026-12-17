@@ -118,7 +118,7 @@ def delete_earlier_booking(doc):
 	if not (attempt := frappe.db.get_value("Shipment", doc.name, ATTEMPT_FIELD)):
 		return
 	references = get_references(doc.name, attempt)
-	look_for = _(" or ").join(references)
+	look_for = " {0} ".format(_("or")).join(references)
 
 	if not is_live():
 		message = _(
