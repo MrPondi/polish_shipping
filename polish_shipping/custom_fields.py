@@ -1,4 +1,4 @@
-from .utils import identity as _
+from erpnext_shipping.utils import identity as _
 
 
 def get_custom_fields():

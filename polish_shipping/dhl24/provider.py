@@ -60,10 +60,9 @@ RETURNED_CODES = {
 }
 # Codes DHL adds later to these two, as it did with the DOR_ and ZWR_ ones
 DELIVERED_PREFIX, RETURNED_PREFIX = "DOR_", "ZWR_"
-# DHL's list has no code that says a shipment is lost for good. One DHL adds joins this set; until then a lost or
-# damaged parcel is In Progress, with DHL24's description of the event in the Shipment's tracking info. Words in a
-# description aren't taken for a status: "damaged packaging, in transit" isn't a lost parcel.
-LOST_CODES: set[str] = set()
+# DHL's list has no code that says a shipment is lost for good: a lost or damaged parcel is In Progress, with DHL24's
+# description of the event in the Shipment's tracking info. Words in a description aren't taken for a status:
+# "damaged packaging, in transit" isn't a lost parcel.
 
 # The pickup type of parcels the sender takes to DHL itself, for which no courier comes
 SELF_DELIVERY = "Self delivery"
@@ -381,8 +380,6 @@ def get_tracking_status(code: str | None, received_by: str | None = None) -> str
 		return "Delivered"
 	if code in RETURNED_CODES or code.startswith(RETURNED_PREFIX):
 		return "Returned"
-	if code in LOST_CODES:
-		return "Lost"
 	return "In Progress"
 
 

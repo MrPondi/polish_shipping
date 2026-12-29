@@ -209,8 +209,8 @@ def book_shipment(
 	name: str,
 	product: str,
 	pickup_date: str,
-	earlier: "EarlierBookings | None" = None,
-	warnings: list | None = None,
+	earlier: "EarlierBookings",
+	warnings: list,
 ) -> bool:
 	"""
 	Book a Shipment with a DHL24 product, to be sent on a day. Returns False when it was booked with DHL24
@@ -242,7 +242,7 @@ def book_shipment(
 	found = None
 	if attempt:
 		# Looked for now that the Shipment is locked: what another booking of it left is at DHL24 by now
-		found, notes = (earlier or EarlierBookings()).get(doc)
+		found, notes = earlier.get(doc)
 
 	if found:
 		booking, pickup_date, adopted_notes = adopt_earlier_booking(
@@ -276,8 +276,7 @@ def book_shipment(
 	# The Shipment is booked whatever fails from here on, and is told as booked
 	if problem := update_delivery_notes(doc, booking):
 		notes.append(problem)
-	if warnings is not None:
-		warnings += [{"shipment": name, "message": note} for note in notes]
+	warnings += [{"shipment": name, "message": note} for note in notes]
 
 	try:
 		update_tracking(name)
