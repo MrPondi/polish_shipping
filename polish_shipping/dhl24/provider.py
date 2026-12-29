@@ -79,9 +79,6 @@ STATUS_INFO_LENGTH = 140
 
 # The Shipment's field that says a booking with DHL24 started (custom_fields.py): see start_attempt
 ATTEMPT_FIELD = "dhl24_booking_attempt"
-# The end of an attempt a patch gave a Shipment that a booking may have left at DHL24 before attempts were saved
-# (patches/mark_unfinished_dhl24_bookings.py), whose DHL24 shipment has the Shipment's name alone as its reference
-LEGACY_ATTEMPT = "before-attempts"
 
 
 class DHL24Provider(ShippingProvider):

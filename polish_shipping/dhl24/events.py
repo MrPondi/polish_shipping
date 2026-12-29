@@ -7,7 +7,6 @@ from polish_shipping.dhl24.client import is_live
 from polish_shipping.dhl24.provider import (
 	ATTEMPT_FIELD,
 	DHL24_ERRORS,
-	LEGACY_ATTEMPT,
 	PROVIDER,
 	booking_reference,
 	get_dhl24_provider,
@@ -109,21 +108,19 @@ def delete_earlier_booking(doc):
 	The shipment is found as the next Book finds one to keep (batch.find_earlier_bookings): created since the
 	booking started, on no Shipment of the site, carrying this Shipment's reference (its name and the site's
 	mark), to its postcode with its parcels. Only such a shipment is deleted. One that carries the reference but
-	goes elsewhere or has other parcels, or carries the Shipment's name alone (a booking from before the site's
-	mark, which another site's Shipment of the same name could have made), is named in a comment for a person
-	to check. When DHL24 can't be asked, a comment names the reference to look for in DHL24.
+	goes elsewhere or has other parcels is named in a comment for a person to check. When DHL24 can't be asked, a
+	comment names the reference to look for in DHL24.
 	"""
 	# Read anew: a booking saves its attempt without changing the Shipment's modified time, so the cancelled
 	# document may not have it
-	if not (attempt := frappe.db.get_value("Shipment", doc.name, ATTEMPT_FIELD)):
+	if not frappe.db.get_value("Shipment", doc.name, ATTEMPT_FIELD):
 		return
-	references = get_references(doc.name, attempt)
-	look_for = " {0} ".format(_("or")).join(references)
+	reference = booking_reference(doc.name)
 
 	if not is_live():
 		message = _(
 			"Shipment {0} was cancelled on a site that doesn't call DHL24 (integrations_live is off). An earlier booking of it stopped before saving DHL24's answer, so DHL24 may have a shipment of it: look in DHL24 for reference {1}, and delete it."
-		).format(doc.name, look_for)
+		).format(doc.name, reference)
 		doc.add_comment("Comment", message)
 		frappe.msgprint(message, title=_("DHL24"), indicator="orange")
 		return
@@ -135,41 +132,27 @@ def delete_earlier_booking(doc):
 			doc,
 			_(
 				"An earlier booking of this Shipment stopped before saving DHL24's answer, and DHL24 couldn't say whether it has a shipment of it: {0}. Look in DHL24 for reference {1}, and delete it."
-			).format(get_message(e), look_for),
+			).format(get_message(e), reference),
 			with_traceback=not isinstance(e, DHL24_ERRORS),
 		)
 		return
 
-	# Only a shipment with the site's mark is surely this Shipment's
-	own = [str(data.shipmentId) for data in found if data.reference == references[0]]
-	unsure = [str(data.shipmentId) for data in found + others if str(data.shipmentId) not in own]
-	if own:
-		delete_earlier_shipments(doc, own)
-	if unsure:
+	if found:
+		delete_earlier_shipments(doc, [str(data.shipmentId) for data in found])
+	if others:
 		doc.add_comment(
 			"Comment",
 			_(
-				"DHL24 shipment {0} carries this Shipment's name as its reference, but may not be this Shipment's (it goes elsewhere, has other parcels, or has no mark of this site), so it isn't deleted. Check it in DHL24, and delete it there if it is this Shipment's."
-			).format(", ".join(unsure)),
+				"DHL24 shipment {0} carries this Shipment's reference, but goes elsewhere or has other parcels, so it isn't deleted. Check it in DHL24, and delete it there if it is this Shipment's."
+			).format(", ".join(str(data.shipmentId) for data in others)),
 		)
-	if not own and not unsure:
+	if not found and not others:
 		doc.add_comment(
 			"Info",
 			_("DHL24 has no shipment that an earlier booking of this Shipment left (reference {0}).").format(
-				look_for
+				reference
 			),
 		)
-
-
-def get_references(name: str, attempt: str) -> list[str]:
-	"""
-	The references a DHL24 shipment of a Shipment's booking attempt can carry: the Shipment's, and its name alone
-	for an attempt from before the reference had the site's mark
-	"""
-	references = [booking_reference(name)]
-	if str(attempt).endswith(LEGACY_ATTEMPT):
-		references.append(name)
-	return references
 
 
 def delete_earlier_shipments(doc, shipment_ids: list[str]):

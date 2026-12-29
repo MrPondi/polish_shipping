@@ -24,7 +24,6 @@ from polish_shipping.dhl24.courier import (
 from polish_shipping.dhl24.provider import (
 	ATTEMPT_FIELD,
 	DHL24_ERRORS,
-	LEGACY_ATTEMPT,
 	PROVIDER,
 	SELF_DELIVERY,
 	booking_reference,
@@ -478,11 +477,8 @@ def find_earlier_bookings(doc, earlier: EarlierBookings | None = None) -> tuple[
 	if not candidates:
 		return [], []
 
-	references = {booking_reference(doc.name)}
-	if str(doc.get(ATTEMPT_FIELD)).endswith(LEGACY_ATTEMPT):
-		# Booked before the reference had the site's mark: by the Shipment's name alone
-		references.add(doc.name)
-	carrying = [data for data in earlier.get_labels_data(candidates) if data.reference in references]
+	reference = booking_reference(doc.name)
+	carrying = [data for data in earlier.get_labels_data(candidates) if data.reference == reference]
 	found = [data for data in carrying if is_for_shipment(data, doc, postcode)]
 	return found, [data for data in carrying if data not in found]
 

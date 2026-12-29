@@ -1,6 +1,5 @@
 import json
 from io import BytesIO
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import frappe
@@ -16,7 +15,7 @@ from polish_shipping.dhl24.batch import (
 )
 from polish_shipping.dhl24.client import DHL24Error
 from polish_shipping.dhl24.courier import book_courier
-from polish_shipping.dhl24.provider import ATTEMPT_FIELD, booking_reference, get_site_mark
+from polish_shipping.dhl24.provider import ATTEMPT_FIELD, booking_reference
 from polish_shipping.dhl24.tests.utils import (
 	DHL24TestCase,
 	labels_data,
@@ -28,13 +27,11 @@ from polish_shipping.dhl24.tests.utils import (
 	make_shipment,
 	set_settings,
 )
-from polish_shipping.patches.mark_unfinished_dhl24_bookings import legacy_attempt
 
 COURIER = {"from": "10:00", "to": "14:00", "note": "Szkło"}
 
 # What the job's commits are in a test that emulates its transactions
 SAVEPOINT = "dhl24_job"
-
 
 # DHL24's answer for a shipment it doesn't have
 NO_SUCH_SHIPMENT = "Błędy walidacji przesyłki: Brak przesyłki o podanym numerze"
@@ -349,24 +346,7 @@ class TestBookShipments(DHL24TestCase):
 		self.assertIn(earlier_day, messages[1])
 		self.assertCountEqual(self.get_comments(shipment.name, "Info"), messages)
 
-	def test_a_booking_from_before_attempts_is_found_by_the_shipments_name(self):
-		shipment, other = make_shipment(), make_shipment()
-		# As the patch marks a Shipment made before attempts were saved
-		for doc in (shipment, other):
-			doc.db_set(ATTEMPT_FIELD, legacy_attempt(doc.creation), update_modified=False)
-		self.client.get_my_shipments.return_value = [listed("90000000007", "00-001")]
-		self.client.get_labels_data.return_value = [
-			labels_data("90000000007", shipment.name, self.day, reference=shipment.name)
-		]
-
-		book_shipments([shipment.name, other.name], "AH", self.day)
-
-		self.assertEqual(frappe.db.get_value("Shipment", shipment.name, "shipment_id"), "90000000007")
-		# Another Shipment's name isn't this one's: it is booked anew
-		self.assertEqual(frappe.db.get_value("Shipment", other.name, "shipment_id"), "90000000001")
-		self.client.create_shipments.assert_called_once()
-
-	def test_a_shipment_by_its_name_alone_isnt_taken_for_an_attempt_of_today(self):
+	def test_a_shipment_that_carries_the_name_alone_isnt_taken(self):
 		shipment = make_shipment()
 		leave_attempt(shipment)
 		self.client.get_my_shipments.return_value = [listed("90000000007", "00-001")]

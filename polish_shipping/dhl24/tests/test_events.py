@@ -17,7 +17,6 @@ from polish_shipping.dhl24.tests.utils import (
 	live_switch,
 	make_shipment,
 )
-from polish_shipping.patches.mark_unfinished_dhl24_bookings import legacy_attempt
 
 
 def make_booked_shipment(shipment_id: str, **values):
@@ -284,16 +283,16 @@ class TestDeleteEarlierBooking(DHL24TestCase):
 		for shipment_id in ("90000000005", "90000000006", "90000000007", "90000000008"):
 			self.assertNotIn(shipment_id, comment)
 
-	def test_a_shipment_found_by_the_shipments_name_alone_isnt_deleted(self):
-		# A booking from before the reference had the site's mark: another site's Shipment could have the name
-		self.shipment.db_set(ATTEMPT_FIELD, legacy_attempt(self.shipment.creation), update_modified=False)
+	def test_a_shipment_that_carries_the_name_alone_isnt_deleted(self):
+		# Without this site's mark, it may be another site's Shipment of the same name
 		self.at_dhl24(labels_data("90000000007", self.shipment.name, self.day, reference=self.shipment.name))
 
 		cancel(self.shipment)
 
 		self.client.delete_shipments.assert_not_called()
-		[comment] = comments(self.shipment)
-		self.assertIn("90000000007", comment)
+		self.assertEqual(comments(self.shipment), [])
+		[info] = comments_of_type(self.shipment, "Info")
+		self.assertIn(booking_reference(self.shipment.name), info)
 
 	def test_nothing_at_dhl24_is_said(self):
 		cancel(self.shipment)
