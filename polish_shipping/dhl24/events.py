@@ -11,6 +11,7 @@ from polish_shipping.dhl24.provider import (
 	booking_reference,
 	get_dhl24_provider,
 )
+from polish_shipping.utils.shipment import get_delivery_notes, get_sales_orders
 
 # The tracking status of a parcel that came back to the sender
 RETURNED = "Returned"
@@ -158,7 +159,7 @@ def delete_earlier_booking(doc):
 def delete_earlier_shipments(doc, shipment_ids: list[str]):
 	"""Delete the DHL24 shipments an earlier booking of a cancelled Shipment left, saying so on it. It never throws."""
 	try:
-		results = get_dhl24_provider(PROVIDER).get_client().delete_shipments(shipment_ids)
+		results = delete_in_dhl24(get_dhl24_provider(PROVIDER).get_client(), shipment_ids)
 	except Exception as e:
 		report_earlier_booking(
 			doc,
@@ -169,12 +170,8 @@ def delete_earlier_shipments(doc, shipment_ids: list[str]):
 		)
 		return
 
-	by_id = {str(result.id): result for result in results if getattr(result, "id", None)}
-	if not by_id and len(results) == len(shipment_ids):
-		by_id = dict(zip(shipment_ids, results, strict=True))
-
 	for shipment_id in shipment_ids:
-		result = by_id.get(shipment_id)
+		result = results.get(shipment_id)
 		if result and result.result:
 			message = _(
 				"DHL24 shipment {0}, which an earlier booking of this Shipment left before saving DHL24's answer, is deleted."
@@ -254,14 +251,10 @@ def cancel_courier_booking(client, doc, cancelled: list) -> bool:
 
 def delete_shipments(client, docs: list):
 	"""Delete the DHL24 shipments of cancelled Shipments, reporting on each one DHL24 keeps"""
-	results = client.delete_shipments([doc.shipment_id for doc in docs])
-	by_id = {str(result.id): result for result in results if getattr(result, "id", None)}
+	results = delete_in_dhl24(client, [doc.shipment_id for doc in docs])
 	deleted = []
-	for idx, doc in enumerate(docs):
-		# By number, or in the order asked when DHL24 gives no numbers
-		result = by_id.get(doc.shipment_id)
-		if not by_id and len(results) == len(docs):
-			result = results[idx]
+	for doc in docs:
+		result = results.get(doc.shipment_id)
 		if result and result.result:
 			deleted.append(doc.shipment_id)
 			continue
@@ -272,6 +265,16 @@ def delete_shipments(client, docs: list):
 		frappe.msgprint(
 			_("DHL24 shipment {0} is deleted.").format(", ".join(deleted)), indicator="green", alert=True
 		)
+
+
+def delete_in_dhl24(client, shipment_ids: list[str]) -> dict:
+	"""Delete DHL24 shipments, returning DHL24's result of each (result, error) by its number"""
+	results = client.delete_shipments(shipment_ids)
+	by_id = {str(result.id): result for result in results if getattr(result, "id", None)}
+	if not by_id and len(results) == len(shipment_ids):
+		# DHL24 gave no numbers: in the order asked
+		return dict(zip(shipment_ids, results, strict=True))
+	return by_id
 
 
 def report_refused(doc, message: str, with_traceback: bool = False):
@@ -330,7 +333,7 @@ def report_returned_parcel(doc, method=None):
 	if not before or before.tracking_status == RETURNED:
 		return
 
-	delivery_notes = sorted({row.delivery_note for row in doc.shipment_delivery_note if row.delivery_note})
+	delivery_notes = get_delivery_notes(doc)
 	if not delivery_notes:
 		return
 
@@ -359,24 +362,6 @@ def report_returned_parcel(doc, method=None):
 				"The DHL24 parcel of Shipment {0}, waybill {1}, came back to the sender{2}. Ship it again, refund the customer, or book the goods back into stock with a return of this Delivery Note."
 			).format(shipment, doc.awb_number or doc.shipment_id, info),
 		)
-
-
-def get_sales_orders(delivery_notes: list[str]) -> dict[str, set[str]]:
-	"""The Sales Orders the Delivery Notes deliver, each with the ones of them that deliver it"""
-	rows = frappe.get_all(
-		"Delivery Note Item",
-		filters={
-			"parenttype": "Delivery Note",
-			"parent": ["in", delivery_notes],
-			"against_sales_order": ["is", "set"],
-		},
-		fields=["parent", "against_sales_order"],
-		distinct=True,
-	)
-	sales_orders = {}
-	for row in rows:
-		sales_orders.setdefault(row.against_sales_order, set()).add(row.parent)
-	return sales_orders
 
 
 def add_comment(doctype: str, name: str, text: str):

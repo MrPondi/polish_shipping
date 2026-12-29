@@ -14,6 +14,7 @@ from erpnext_shipping.erpnext_shipping.utils import get_country_code, get_delive
 from frappe import _
 
 from polish_shipping.utils.address import phone_digits
+from polish_shipping.utils.shipment import get_delivery_notes
 
 # woocommerce_conduit's Link to the recipient's Contact, which a site has only with that app. It is read on the
 # Delivery Note, not its Sales Order, as a person may change it there, or empty it to ship to the buyer.
@@ -100,7 +101,7 @@ def get_order_recipients(doc) -> list[str | None]:
 	Whom the Shipment's Delivery Notes are for: an empty list when none names a recipient, else each one's
 	recipient (None for the buyer), once each
 	"""
-	delivery_notes = sorted({row.delivery_note for row in doc.shipment_delivery_note if row.delivery_note})
+	delivery_notes = get_delivery_notes(doc)
 	if not (delivery_notes and has_recipient_field()):
 		return []
 

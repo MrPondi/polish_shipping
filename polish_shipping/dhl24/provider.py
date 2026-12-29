@@ -27,6 +27,7 @@ from polish_shipping.dhl24.client import (
 )
 from polish_shipping.dhl24.receiver import get_receiver_party
 from polish_shipping.dhl24.request import CARRIER, CURRENCY, PRODUCTS
+from polish_shipping.utils.shipment import get_delivery_notes, get_sales_orders
 
 # What DHL24 answered instead of a result, that it didn't answer, or that the site doesn't call it, all of which the
 # user is shown
@@ -408,23 +409,10 @@ def render_comment(settings, doc) -> str | None:
 	"""The comment printed on the waybill, from the template of DHL24 Settings"""
 	if not (settings.comment_template and doc):
 		return None
+	sales_orders = [
+		frappe.get_doc("Sales Order", name) for name in sorted(get_sales_orders(get_delivery_notes(doc)))
+	]
 	# Only a System Manager can change the template, and Frappe renders it in a sandbox
 	return frappe.render_template(  # nosemgrep: frappe-ssti
-		settings.comment_template, {"doc": doc, "sales_orders": get_sales_orders(doc)}
+		settings.comment_template, {"doc": doc, "sales_orders": sales_orders}
 	).strip()
-
-
-def get_sales_orders(doc) -> list:
-	"""The Sales Orders of a Shipment's Delivery Notes"""
-	delivery_notes = [row.delivery_note for row in doc.shipment_delivery_note if row.delivery_note]
-	if not delivery_notes:
-		return []
-
-	names = frappe.get_all(
-		"Delivery Note Item",
-		filters={"parent": ["in", delivery_notes], "against_sales_order": ["is", "set"]},
-		pluck="against_sales_order",
-		distinct=True,
-		order_by="against_sales_order",
-	)
-	return [frappe.get_doc("Sales Order", name) for name in names]

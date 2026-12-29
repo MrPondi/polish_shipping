@@ -34,6 +34,7 @@ from polish_shipping.dhl24.provider import (
 )
 from polish_shipping.dhl24.request import PRODUCTS, pieces
 from polish_shipping.utils.address import postcode_digits
+from polish_shipping.utils.shipment import get_delivery_notes
 
 # The realtime event the booking job ends with, which the DHL24 Shipment list waits for
 BOOKING_DONE = "dhl24_booking_done"
@@ -327,7 +328,7 @@ def update_delivery_notes(doc, booking: dict) -> str | None:
 	Set the parcel service of a booked Shipment's Delivery Notes. It never throws, as the Shipment is booked
 	whatever happens to them: what went wrong is logged and commented on the Shipment, and returned.
 	"""
-	delivery_notes = [row.delivery_note for row in doc.shipment_delivery_note if row.delivery_note]
+	delivery_notes = get_delivery_notes(doc)
 	if not delivery_notes:
 		return None
 
@@ -341,7 +342,7 @@ def update_delivery_notes(doc, booking: dict) -> str | None:
 
 def report_delivery_notes_failure(doc, booking: dict, delivery_notes: list[str]) -> str:
 	"""Log why a booked Shipment's Delivery Notes weren't updated (in the except that caught it), and comment it"""
-	delivery_notes = ", ".join(sorted(set(delivery_notes)))
+	delivery_notes = ", ".join(delivery_notes)
 	try:
 		frappe.db.rollback()
 		log = frappe.log_error(

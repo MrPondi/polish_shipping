@@ -17,7 +17,6 @@ from polish_shipping.dhl24.provider import (
 	DHL24Provider,
 	booking_reference,
 	get_dhl24_provider,
-	get_sales_orders,
 	get_site_mark,
 	get_tracking_status,
 )
@@ -25,7 +24,6 @@ from polish_shipping.dhl24.receiver import get_receiver_preview
 from polish_shipping.dhl24.tests.utils import (
 	DHL24TestCase,
 	live_switch,
-	make_contact,
 	make_pdf,
 	make_shipment,
 	set_settings,
@@ -243,7 +241,8 @@ class TestBooking(DHL24TestCase):
 		[sent] = self.client.create_shipments.call_args.args[0]
 		self.assertEqual(sent["comment"], f"Zam. {shipment.name}")
 
-	def test_sales_orders_of_the_delivery_notes(self):
+	def test_comment_with_the_sales_orders_of_the_delivery_notes(self):
+		set_settings(comment_template="Zam. {{ sales_orders|map(attribute='name')|join(', ') }}")
 		sales_order = frappe.new_doc("Sales Order")
 		sales_order.name = "_Test-DHL24-SO"
 		sales_order.db_insert()
@@ -264,7 +263,10 @@ class TestBooking(DHL24TestCase):
 
 		shipment = make_shipment(shipment_delivery_note=[{"delivery_note": delivery_note.name}])
 
-		self.assertEqual([order.name for order in get_sales_orders(shipment)], [sales_order.name])
+		DHL24Provider().create_shipment(make_context(shipment), {"service_id": "AH"})
+
+		[sent] = self.client.create_shipments.call_args.args[0]
+		self.assertEqual(sent["comment"], f"Zam. {sales_order.name}")
 
 
 class TestLabelsAndTracking(DHL24TestCase):
