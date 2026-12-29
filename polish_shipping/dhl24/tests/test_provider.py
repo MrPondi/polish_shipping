@@ -517,18 +517,16 @@ class TestLiveSwitch(DHL24TestCase):
 
 class TestGiftRecipient(DHL24TestCase):
 	"""
-	An order shipped to someone else than its buyer goes to them: the Contact woocommerce_conduit links to its Sales
-	Order and Delivery Note
+	An order shipped to someone else than its buyer goes to them: the Contact woocommerce_conduit links to its
+	Delivery Note
 	"""
 
 	def setUp(self):
 		super().setUp()
 		self.field = receiver.RECIPIENT_FIELD
-		if not (
-			receiver.has_recipient_field("Delivery Note") and receiver.has_recipient_field("Sales Order")
-		):
+		if not receiver.has_recipient_field():
 			# A site without woocommerce_conduit (CI's) has no such column, which a test can't add without a
-			# commit: ERPNext's own Link to a Contact on both stands for it
+			# commit: ERPNext's own Link to a Contact stands for it
 			self.field = "contact_person"
 			patcher = patch.object(receiver, "RECIPIENT_FIELD", self.field)
 			patcher.start()
@@ -589,10 +587,6 @@ class TestGiftRecipient(DHL24TestCase):
 		# The buyer's, the Shipment's delivery Contact
 		self.assertEqual(sent["contactEmail"], "anna@example.com")
 
-	def test_a_delivery_note_from_before_the_field_is_read_through_its_sales_order(self):
-		shipment = self.make_shipment(self.make_delivery_note(order_recipient=self.make_recipient()))
-		self.assertEqual(self.book(shipment)["contactPerson"], "Zofia _Test Obdarowana")
-
 	def test_the_buyers_phone_for_a_recipient_without_one_dhl24_takes(self):
 		for phone in (None, "+49 30 1234567", "12345"):
 			with self.subTest(phone=phone):
@@ -605,8 +599,15 @@ class TestGiftRecipient(DHL24TestCase):
 				self.assertEqual(sent["contactPhone"], "600100200")
 
 	def test_orders_that_name_no_recipient_go_to_the_buyer(self):
-		for shipment in (self.make_shipment(self.make_delivery_note()), make_shipment()):
-			with self.subTest(shipment=shipment.name):
+		cases = {
+			"no recipient": self.make_shipment(self.make_delivery_note()),
+			"emptied on the Delivery Note": self.make_shipment(
+				self.make_delivery_note(order_recipient=self.make_recipient())
+			),
+			"no Delivery Note": make_shipment(),
+		}
+		for case, shipment in cases.items():
+			with self.subTest(case=case):
 				sent = self.book(shipment)
 				self.assertEqual(sent["name"], "_Test DHL24 Delivery")
 				self.assertEqual(sent["contactPerson"], "Anna _Test Kowalska")

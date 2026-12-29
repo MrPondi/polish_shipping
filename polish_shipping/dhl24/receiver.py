@@ -5,8 +5,8 @@ An order shipped to someone other than its buyer, a gift say, has a recipient: w
 Contact of their own, with their name and the shipping phone of the order (which may be empty), and links it to
 that order's Sales Order, and so its Delivery Note, as `woocommerce_recipient_contact`. When the Shipment's Delivery
 Notes name a recipient, the label names them, with their phone if DHL24 takes it, else the buyer's, and DHL24's
-emails go to the buyer. A Shipment whose orders name none is addressed as before: to the Customer's name, with its
-delivery Contact.
+emails go to the buyer. A Shipment whose orders name none is addressed to the Customer's name, with its delivery
+Contact.
 """
 
 import frappe
@@ -15,8 +15,8 @@ from frappe import _
 
 from polish_shipping.utils.address import phone_digits
 
-# woocommerce_conduit's Link to the recipient's Contact, on Sales Order and Delivery Note, which a site has only
-# with that app. A Delivery Note made before it had the field is read through its Sales Orders.
+# woocommerce_conduit's Link to the recipient's Contact, which a site has only with that app. It is read on the
+# Delivery Note, not its Sales Order, as a person may change it there, or empty it to ship to the buyer.
 RECIPIENT_FIELD = "woocommerce_recipient_contact"
 
 CONTACT_FIELDS = ["name", "first_name", "last_name", "company_name", "email_id", "phone", "mobile_no"]
@@ -101,60 +101,21 @@ def get_order_recipients(doc) -> list[str | None]:
 	recipient (None for the buyer), once each
 	"""
 	delivery_notes = sorted({row.delivery_note for row in doc.shipment_delivery_note if row.delivery_note})
-	if not delivery_notes:
+	if not (delivery_notes and has_recipient_field()):
 		return []
 
-	on_delivery_notes = {}
-	if has_recipient_field("Delivery Note"):
-		on_delivery_notes = dict(
-			frappe.get_all(
-				"Delivery Note",
-				filters={"name": ["in", delivery_notes]},
-				fields=["name", RECIPIENT_FIELD],
-				as_list=True,
-			)
-		)
-	on_sales_orders = get_sales_order_recipients(delivery_notes)
-
-	recipients = []
-	for delivery_note in delivery_notes:
-		names = {on_delivery_notes.get(delivery_note)} - {None, ""} or on_sales_orders.get(
-			delivery_note, set()
-		)
-		recipients += sorted(names) or [None]
-	recipients = list(dict.fromkeys(recipients))
+	recipients = frappe.get_all(
+		"Delivery Note",
+		filters={"name": ["in", delivery_notes]},
+		pluck=RECIPIENT_FIELD,
+		order_by="name asc",
+	)
+	recipients = list(dict.fromkeys(recipient or None for recipient in recipients))
 	return [] if recipients == [None] else recipients
 
 
-def get_sales_order_recipients(delivery_notes: list[str]) -> dict[str, set[str]]:
-	"""The recipients of the Sales Orders of Delivery Notes, by Delivery Note"""
-	if not has_recipient_field("Sales Order"):
-		return {}
-	rows = frappe.get_all(
-		"Delivery Note Item",
-		filters={"parent": ["in", delivery_notes], "against_sales_order": ["is", "set"]},
-		fields=["parent", "against_sales_order"],
-		distinct=True,
-	)
-	if not rows:
-		return {}
-	recipients = dict(
-		frappe.get_all(
-			"Sales Order",
-			filters={"name": ["in", list({row.against_sales_order for row in rows})]},
-			fields=["name", RECIPIENT_FIELD],
-			as_list=True,
-		)
-	)
-	by_delivery_note = {}
-	for row in rows:
-		if recipient := recipients.get(row.against_sales_order):
-			by_delivery_note.setdefault(row.parent, set()).add(recipient)
-	return by_delivery_note
-
-
-def has_recipient_field(doctype: str) -> bool:
-	return bool(frappe.get_meta(doctype).has_field(RECIPIENT_FIELD))
+def has_recipient_field() -> bool:
+	return bool(frappe.get_meta("Delivery Note").has_field(RECIPIENT_FIELD))
 
 
 def get_buyer_contact_name(doc, recipient: str) -> str | None:
