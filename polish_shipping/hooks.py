@@ -8,6 +8,7 @@ app_license = "gpl-3.0"
 required_apps = ["erpnext", "erpnext_shipping"]
 
 after_install = "polish_shipping.install.after_install"
+after_migrate = "polish_shipping.install.after_migrate"
 
 doctype_js = {"Shipment": "public/js/shipment.js"}
 
