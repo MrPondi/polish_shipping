@@ -124,7 +124,10 @@ dhl24.book_courier = async function (shipments, on_booked) {
 		frappe.throw(__("Select the Shipments to book a courier for."));
 	}
 
-	const pickup = await get_pickup(shipments[0]);
+	const [pickup, unanswered] = await Promise.all([
+		get_pickup(shipments[0]),
+		frappe.xcall("polish_shipping.dhl24.courier.get_unanswered", { shipments }),
+	]);
 	const dialog = new frappe.ui.Dialog({
 		title: __("Book DHL Courier"),
 		fields: [
@@ -139,9 +142,26 @@ dhl24.book_courier = async function (shipments, on_booked) {
 				...field,
 				reqd: field.fieldtype === "Time",
 			})),
+			// DHL24 gives no list of its couriers, so only a person can look
+			...(unanswered.length
+				? [
+						{
+							fieldname: "checked",
+							fieldtype: "Check",
+							label: __("I looked in DHL24: it has no courier for them"),
+							description: __(
+								"DHL24 never answered when a courier was booked for {0}, so it may have one already.",
+								[unanswered.map(frappe.utils.escape_html).join(", ")]
+							),
+						},
+				  ]
+				: []),
 		],
 		primary_action_label: __("Book"),
 		primary_action({ note, ...values }) {
+			if (unanswered.length && !values.checked) {
+				frappe.throw(__("Look in DHL24 first, and tick that it has no courier for them."));
+			}
 			frappe.call({
 				method: "polish_shipping.dhl24.courier.book_courier",
 				args: { shipments, additional_info: note, ...values },

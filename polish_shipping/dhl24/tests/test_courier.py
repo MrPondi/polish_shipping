@@ -4,8 +4,8 @@ import frappe
 from frappe.utils import add_days, today
 
 from polish_shipping.dhl24 import courier
-from polish_shipping.dhl24.client import DHL24Error
-from polish_shipping.dhl24.courier import book_courier, get_pickup
+from polish_shipping.dhl24.client import DHL24Error, DHL24UnreachableError
+from polish_shipping.dhl24.courier import book_courier, get_pickup, get_unanswered
 from polish_shipping.dhl24.tests.utils import DHL24TestCase, made_at, make_address, make_shipment
 
 # A Tuesday, the day after it, and the Saturday of that week
@@ -109,6 +109,47 @@ class TestBookCourier(DHL24TestCase):
 			frappe.ValidationError, book_courier, [shipment.name], self.tomorrow, "10:00", "14:00"
 		)
 		self.assertIsNone(frappe.db.get_value("Shipment", shipment.name, "courier_booking"))
+		# DHL24 answered, so there is nothing to look for
+		self.assertEqual(get_unanswered([shipment.name]), [])
+
+	def test_after_a_lost_answer_another_is_booked_only_once_a_person_looked(self):
+		shipments = [self.make_booked_shipment("1").name, self.make_booked_shipment("2").name]
+		self.client.book_courier.side_effect = DHL24UnreachableError(TimeoutError("timed out"))
+		with self.assertRaisesRegex(frappe.ValidationError, "look there before booking another"):
+			book_courier(shipments, self.tomorrow, "10:00", "14:00")
+		self.assertEqual(get_unanswered(shipments), sorted(shipments))
+
+		self.client.book_courier.reset_mock(side_effect=True)
+		with self.assertRaisesRegex(frappe.ValidationError, "never answered"):
+			book_courier(shipments[:1], self.tomorrow, "10:00", "14:00")
+		self.client.book_courier.assert_not_called()
+
+		book_courier(shipments, self.tomorrow, "10:00", "14:00", checked=1)
+		self.client.book_courier.assert_called_once()
+		self.assertEqual(get_unanswered(shipments), [])
+
+	def test_the_attempt_is_committed_before_dhl24_is_asked_and_the_courier_after(self):
+		shipment = self.make_booked_shipment("1")
+		commits = []
+
+		def ask(*args):
+			self.assertTrue(frappe.db.get_value("Shipment", shipment.name, courier.COURIER_ATTEMPT_FIELD))
+			commits.append(self.commit.call_count)
+			return ["ORDER-1"]
+
+		self.client.book_courier.side_effect = ask
+		self.commit.reset_mock()
+		book_courier([shipment.name], self.tomorrow, "10:00", "14:00")
+		self.assertEqual((commits, self.commit.call_count), ([1], 2))
+
+	def test_a_courier_someone_else_booked_meanwhile_is_not_booked_again(self):
+		shipment = self.make_booked_shipment("1")
+		stale = frappe.get_doc("Shipment", shipment.name)
+		# Booked by another user while this booking waited for the Shipment
+		shipment.db_set("courier_booking", "ORDER-0")
+		with self.assertRaisesRegex(frappe.ValidationError, "ORDER-0"):
+			courier.book_courier_for([stale], self.tomorrow, "10:00", "14:00")
+		self.client.book_courier.assert_not_called()
 
 	def test_same_day_pickup_only_before_the_cut_off(self):
 		with self.change_settings("Shipping Settings", {"same_day_pickup_until": "12:00"}):
