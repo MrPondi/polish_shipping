@@ -160,7 +160,6 @@ def book_shipments(shipments: list[str], product: str, pickup_date: str, courier
 				booking = book_courier_for(
 					docs, getdate(pickup_date), courier["from"], courier["to"], courier.get("note")
 				)
-				frappe.db.commit()
 				summary["couriers"].append({"booking": booking, "shipments": names})
 			except Exception as e:
 				frappe.db.rollback()
@@ -190,11 +189,11 @@ def get_other_day_warning(doc, pickup_date: str) -> str:
 
 def comment_courier_refusal(docs: list, error: str):
 	"""
-	Say on each Shipment that no courier was booked for it, and why, as the summary is shown once: it stays in the
+	Say on each Shipment that it has no courier, and why, as the summary is shown once: it stays in the
 	DHL24 Shipment list, where Book Courier books one. It never throws, as the user is told by the summary.
 	"""
 	message = _(
-		"Booked with DHL24, but no courier was booked for it: {0} Book one with Book Courier in the DHL24 Shipment list."
+		"Booked with DHL24, but without a courier: {0} Book one with Book Courier in the DHL24 Shipment list."
 	).format(error if error.endswith(".") else f"{error}.")
 	try:
 		for doc in docs:

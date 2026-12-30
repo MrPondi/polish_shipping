@@ -38,6 +38,22 @@ def get_custom_fields():
 				"module": "Polish Shipping",
 			},
 			{
+				"fieldname": "dhl24_courier_attempt",
+				"label": _("DHL24 Courier Attempt"),
+				"fieldtype": "Data",
+				"description": _(
+					"When the booking of a courier with DHL24 started, saved before DHL24 is asked. A Shipment that has it and no courier may have one at DHL24 all the same, which a person looks for before booking another."
+				),
+				"read_only": 1,
+				"hidden": 1,
+				"print_hide": 1,
+				"allow_on_submit": 1,
+				"no_copy": 1,
+				"translatable": 0,
+				"insert_after": "dhl24_booking_attempt",
+				"module": "Polish Shipping",
+			},
+			{
 				"fieldname": "dhl24_tracking_stopped",
 				"label": _("DHL24 Tracking Stopped"),
 				"fieldtype": "Date",

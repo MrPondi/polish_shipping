@@ -182,7 +182,7 @@ class TestBookShipments(DHL24TestCase):
 		self.assertEqual(
 			self.get_comments(shipment.name, "Comment"),
 			[
-				"Booked with DHL24, but no courier was booked for it: Kurier niedostępny w tych godzinach. Book one with Book Courier in the DHL24 Shipment list."
+				"Booked with DHL24, but without a courier: Kurier niedostępny w tych godzinach. Book one with Book Courier in the DHL24 Shipment list."
 			],
 		)
 
