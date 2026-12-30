@@ -129,6 +129,8 @@ def get_rows(name: str | None = None) -> list[frappe._dict]:
 			# Which list filters read the fields of
 			doctype="DHL24 Shipment",
 			name=shipment.name,
+			# The Shipment's: the list would call the row a draft
+			docstatus=1,
 			owner=shipment.owner,
 			creation=shipment.creation,
 			modified=shipment.modified,

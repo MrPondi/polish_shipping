@@ -24,7 +24,11 @@ function show_dhl24_receiver(frm) {
 		return;
 	}
 	frappe
-		.xcall("polish_shipping.dhl24.receiver.get_receiver_preview", { shipment: frm.doc.name })
+		.xcall(
+			"polish_shipping.dhl24.receiver.get_receiver_preview",
+			{ shipment: frm.doc.name },
+			"GET"
+		)
 		.then((receiver) => {
 			if (!receiver) return;
 			if (receiver.error) {
