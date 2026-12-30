@@ -17,7 +17,6 @@ from polish_shipping.dhl24.provider import (
 	DHL24Provider,
 	booking_reference,
 	get_dhl24_provider,
-	get_sales_orders,
 	get_site_mark,
 	get_tracking_status,
 )
@@ -25,7 +24,6 @@ from polish_shipping.dhl24.receiver import get_receiver_preview
 from polish_shipping.dhl24.tests.utils import (
 	DHL24TestCase,
 	live_switch,
-	make_contact,
 	make_pdf,
 	make_shipment,
 	set_settings,
@@ -243,7 +241,8 @@ class TestBooking(DHL24TestCase):
 		[sent] = self.client.create_shipments.call_args.args[0]
 		self.assertEqual(sent["comment"], f"Zam. {shipment.name}")
 
-	def test_sales_orders_of_the_delivery_notes(self):
+	def test_comment_with_the_sales_orders_of_the_delivery_notes(self):
+		set_settings(comment_template="Zam. {{ sales_orders|map(attribute='name')|join(', ') }}")
 		sales_order = frappe.new_doc("Sales Order")
 		sales_order.name = "_Test-DHL24-SO"
 		sales_order.db_insert()
@@ -264,7 +263,10 @@ class TestBooking(DHL24TestCase):
 
 		shipment = make_shipment(shipment_delivery_note=[{"delivery_note": delivery_note.name}])
 
-		self.assertEqual([order.name for order in get_sales_orders(shipment)], [sales_order.name])
+		DHL24Provider().create_shipment(make_context(shipment), {"service_id": "AH"})
+
+		[sent] = self.client.create_shipments.call_args.args[0]
+		self.assertEqual(sent["comment"], f"Zam. {sales_order.name}")
 
 
 class TestLabelsAndTracking(DHL24TestCase):
@@ -517,18 +519,16 @@ class TestLiveSwitch(DHL24TestCase):
 
 class TestGiftRecipient(DHL24TestCase):
 	"""
-	An order shipped to someone else than its buyer goes to them: the Contact woocommerce_conduit links to its Sales
-	Order and Delivery Note
+	An order shipped to someone else than its buyer goes to them: the Contact woocommerce_conduit links to its
+	Delivery Note
 	"""
 
 	def setUp(self):
 		super().setUp()
 		self.field = receiver.RECIPIENT_FIELD
-		if not (
-			receiver.has_recipient_field("Delivery Note") and receiver.has_recipient_field("Sales Order")
-		):
+		if not receiver.has_recipient_field():
 			# A site without woocommerce_conduit (CI's) has no such column, which a test can't add without a
-			# commit: ERPNext's own Link to a Contact on both stands for it
+			# commit: ERPNext's own Link to a Contact stands for it
 			self.field = "contact_person"
 			patcher = patch.object(receiver, "RECIPIENT_FIELD", self.field)
 			patcher.start()
@@ -589,10 +589,6 @@ class TestGiftRecipient(DHL24TestCase):
 		# The buyer's, the Shipment's delivery Contact
 		self.assertEqual(sent["contactEmail"], "anna@example.com")
 
-	def test_a_delivery_note_from_before_the_field_is_read_through_its_sales_order(self):
-		shipment = self.make_shipment(self.make_delivery_note(order_recipient=self.make_recipient()))
-		self.assertEqual(self.book(shipment)["contactPerson"], "Zofia _Test Obdarowana")
-
 	def test_the_buyers_phone_for_a_recipient_without_one_dhl24_takes(self):
 		for phone in (None, "+49 30 1234567", "12345"):
 			with self.subTest(phone=phone):
@@ -605,8 +601,15 @@ class TestGiftRecipient(DHL24TestCase):
 				self.assertEqual(sent["contactPhone"], "600100200")
 
 	def test_orders_that_name_no_recipient_go_to_the_buyer(self):
-		for shipment in (self.make_shipment(self.make_delivery_note()), make_shipment()):
-			with self.subTest(shipment=shipment.name):
+		cases = {
+			"no recipient": self.make_shipment(self.make_delivery_note()),
+			"emptied on the Delivery Note": self.make_shipment(
+				self.make_delivery_note(order_recipient=self.make_recipient())
+			),
+			"no Delivery Note": make_shipment(),
+		}
+		for case, shipment in cases.items():
+			with self.subTest(case=case):
 				sent = self.book(shipment)
 				self.assertEqual(sent["name"], "_Test DHL24 Delivery")
 				self.assertEqual(sent["contactPerson"], "Anna _Test Kowalska")

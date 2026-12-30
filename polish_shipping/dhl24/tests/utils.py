@@ -62,8 +62,8 @@ def clear_settings_cache():
 	frappe.clear_document_cache("DHL24 Settings", "DHL24 Settings")
 
 
-def make_client(**results) -> MagicMock:
-	"""A DHL24 client whose methods return `results`, and record how they were called"""
+def make_client() -> MagicMock:
+	"""A DHL24 client whose methods answer that all went well, and record how they were called"""
 	client = MagicMock(spec=DHL24Client)
 	client.get_price.return_value = (20.0, 10.0)
 	client.create_shipments.return_value = ["90000000001"]
@@ -84,9 +84,6 @@ def make_client(**results) -> MagicMock:
 	# No shipment of earlier bookings at DHL24
 	client.get_my_shipments.return_value = []
 	client.get_labels_data.return_value = []
-	for method, result in results.items():
-		getattr(client, method).side_effect = None
-		getattr(client, method).return_value = result
 	return client
 
 

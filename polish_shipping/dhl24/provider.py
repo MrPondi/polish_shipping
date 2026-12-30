@@ -27,6 +27,7 @@ from polish_shipping.dhl24.client import (
 )
 from polish_shipping.dhl24.receiver import get_receiver_party
 from polish_shipping.dhl24.request import CARRIER, CURRENCY, PRODUCTS
+from polish_shipping.utils.shipment import get_delivery_notes, get_sales_orders
 
 # What DHL24 answered instead of a result, that it didn't answer, or that the site doesn't call it, all of which the
 # user is shown
@@ -59,10 +60,9 @@ RETURNED_CODES = {
 }
 # Codes DHL adds later to these two, as it did with the DOR_ and ZWR_ ones
 DELIVERED_PREFIX, RETURNED_PREFIX = "DOR_", "ZWR_"
-# DHL's list has no code that says a shipment is lost for good. One DHL adds joins this set; until then a lost or
-# damaged parcel is In Progress, with DHL24's description of the event in the Shipment's tracking info. Words in a
-# description aren't taken for a status: "damaged packaging, in transit" isn't a lost parcel.
-LOST_CODES: set[str] = set()
+# DHL's list has no code that says a shipment is lost for good: a lost or damaged parcel is In Progress, with DHL24's
+# description of the event in the Shipment's tracking info. Words in a description aren't taken for a status:
+# "damaged packaging, in transit" isn't a lost parcel.
 
 # The pickup type of parcels the sender takes to DHL itself, for which no courier comes
 SELF_DELIVERY = "Self delivery"
@@ -79,9 +79,6 @@ STATUS_INFO_LENGTH = 140
 
 # The Shipment's field that says a booking with DHL24 started (custom_fields.py): see start_attempt
 ATTEMPT_FIELD = "dhl24_booking_attempt"
-# The end of an attempt a patch gave a Shipment that a booking may have left at DHL24 before attempts were saved
-# (patches/mark_unfinished_dhl24_bookings.py), whose DHL24 shipment has the Shipment's name alone as its reference
-LEGACY_ATTEMPT = "before-attempts"
 
 
 class DHL24Provider(ShippingProvider):
@@ -383,8 +380,6 @@ def get_tracking_status(code: str | None, received_by: str | None = None) -> str
 		return "Delivered"
 	if code in RETURNED_CODES or code.startswith(RETURNED_PREFIX):
 		return "Returned"
-	if code in LOST_CODES:
-		return "Lost"
 	return "In Progress"
 
 
@@ -411,23 +406,10 @@ def render_comment(settings, doc) -> str | None:
 	"""The comment printed on the waybill, from the template of DHL24 Settings"""
 	if not (settings.comment_template and doc):
 		return None
+	sales_orders = [
+		frappe.get_doc("Sales Order", name) for name in sorted(get_sales_orders(get_delivery_notes(doc)))
+	]
 	# Only a System Manager can change the template, and Frappe renders it in a sandbox
 	return frappe.render_template(  # nosemgrep: frappe-ssti
-		settings.comment_template, {"doc": doc, "sales_orders": get_sales_orders(doc)}
+		settings.comment_template, {"doc": doc, "sales_orders": sales_orders}
 	).strip()
-
-
-def get_sales_orders(doc) -> list:
-	"""The Sales Orders of a Shipment's Delivery Notes"""
-	delivery_notes = [row.delivery_note for row in doc.shipment_delivery_note if row.delivery_note]
-	if not delivery_notes:
-		return []
-
-	names = frappe.get_all(
-		"Delivery Note Item",
-		filters={"parent": ["in", delivery_notes], "against_sales_order": ["is", "set"]},
-		pluck="against_sales_order",
-		distinct=True,
-		order_by="against_sales_order",
-	)
-	return [frappe.get_doc("Sales Order", name) for name in names]

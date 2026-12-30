@@ -24,7 +24,6 @@ from polish_shipping.dhl24.courier import (
 from polish_shipping.dhl24.provider import (
 	ATTEMPT_FIELD,
 	DHL24_ERRORS,
-	LEGACY_ATTEMPT,
 	PROVIDER,
 	SELF_DELIVERY,
 	booking_reference,
@@ -35,6 +34,7 @@ from polish_shipping.dhl24.provider import (
 )
 from polish_shipping.dhl24.request import PRODUCTS, pieces
 from polish_shipping.utils.address import postcode_digits
+from polish_shipping.utils.shipment import get_delivery_notes
 
 # The realtime event the booking job ends with, which the DHL24 Shipment list waits for
 BOOKING_DONE = "dhl24_booking_done"
@@ -209,8 +209,8 @@ def book_shipment(
 	name: str,
 	product: str,
 	pickup_date: str,
-	earlier: "EarlierBookings | None" = None,
-	warnings: list | None = None,
+	earlier: "EarlierBookings",
+	warnings: list,
 ) -> bool:
 	"""
 	Book a Shipment with a DHL24 product, to be sent on a day. Returns False when it was booked with DHL24
@@ -242,7 +242,7 @@ def book_shipment(
 	found = None
 	if attempt:
 		# Looked for now that the Shipment is locked: what another booking of it left is at DHL24 by now
-		found, notes = (earlier or EarlierBookings()).get(doc)
+		found, notes = earlier.get(doc)
 
 	if found:
 		booking, pickup_date, adopted_notes = adopt_earlier_booking(
@@ -276,8 +276,7 @@ def book_shipment(
 	# The Shipment is booked whatever fails from here on, and is told as booked
 	if problem := update_delivery_notes(doc, booking):
 		notes.append(problem)
-	if warnings is not None:
-		warnings += [{"shipment": name, "message": note} for note in notes]
+	warnings += [{"shipment": name, "message": note} for note in notes]
 
 	try:
 		update_tracking(name)
@@ -328,7 +327,7 @@ def update_delivery_notes(doc, booking: dict) -> str | None:
 	Set the parcel service of a booked Shipment's Delivery Notes. It never throws, as the Shipment is booked
 	whatever happens to them: what went wrong is logged and commented on the Shipment, and returned.
 	"""
-	delivery_notes = [row.delivery_note for row in doc.shipment_delivery_note if row.delivery_note]
+	delivery_notes = get_delivery_notes(doc)
 	if not delivery_notes:
 		return None
 
@@ -342,7 +341,7 @@ def update_delivery_notes(doc, booking: dict) -> str | None:
 
 def report_delivery_notes_failure(doc, booking: dict, delivery_notes: list[str]) -> str:
 	"""Log why a booked Shipment's Delivery Notes weren't updated (in the except that caught it), and comment it"""
-	delivery_notes = ", ".join(sorted(set(delivery_notes)))
+	delivery_notes = ", ".join(delivery_notes)
 	try:
 		frappe.db.rollback()
 		log = frappe.log_error(
@@ -478,11 +477,8 @@ def find_earlier_bookings(doc, earlier: EarlierBookings | None = None) -> tuple[
 	if not candidates:
 		return [], []
 
-	references = {booking_reference(doc.name)}
-	if str(doc.get(ATTEMPT_FIELD)).endswith(LEGACY_ATTEMPT):
-		# Booked before the reference had the site's mark: by the Shipment's name alone
-		references.add(doc.name)
-	carrying = [data for data in earlier.get_labels_data(candidates) if data.reference in references]
+	reference = booking_reference(doc.name)
+	carrying = [data for data in earlier.get_labels_data(candidates) if data.reference == reference]
 	found = [data for data in carrying if is_for_shipment(data, doc, postcode)]
 	return found, [data for data in carrying if data not in found]
 

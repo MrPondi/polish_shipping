@@ -120,7 +120,7 @@ def contact(contact: frappe._dict | None, address: frappe._dict) -> dict:
 
 def receiver(address: dict) -> dict:
 	"""The receiver's address, which also says where and what kind it is"""
-	# B is a business address, which the Qt client that this comes from sent for every receiver
+	# B is a business address: every receiver is sent as one, people too
 	return {"country": COUNTRY, "addressType": "B", **address}
 
 
@@ -269,5 +269,5 @@ def truncate(text: str | None, length: int, ellipsis: bool = False) -> str | Non
 
 
 def compact(values: dict) -> dict:
-	"""The values that are set. Those that aren't are left out, as the Qt client of DHL24 left them out."""
+	"""The values that are set. Those that aren't are left out of the request, not sent empty."""
 	return {key: value for key, value in values.items() if value is not None and value != ""}

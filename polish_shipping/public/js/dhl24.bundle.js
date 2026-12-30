@@ -197,7 +197,7 @@ function show_summary(summary) {
 	if (summary.booked.length) {
 		sections.push(`<p>${__("Booked")}</p>${list(summary.booked.map(link))}`);
 	}
-	if (summary.warnings && summary.warnings.length) {
+	if (summary.warnings.length) {
 		const rows = summary.warnings.map(
 			(row) => `${link(row.shipment)}: ${escape(row.message)}`
 		);

@@ -277,13 +277,13 @@ class DHL24Client:
 			data += get_items(self.call("getLabelsData", itemsToLabelData={"item": items}))
 		return data
 
-	def get_pnp(self, date: str, shipment_type: str = "ALL") -> bytes:
+	def get_pnp(self, date: str) -> bytes:
 		"""
-		The PNP (Potwierdzenie Nadania Przesyłek) of a day: the PDF that lists the shipments sent on it, which
-		the courier signs. `shipment_type` is ALL, EX (domestic parcels), DR (domestic freight), PR or 2EUROPE.
+		The PNP (Potwierdzenie Nadania Przesyłek) of a day: the PDF that lists the shipments sent on it, of
+		every type, which the courier signs
 		"""
 		# getPnp is the one operation that takes the authData inside its request
-		result = self.send("getPnp", pnpRequest={"authData": self.auth, "date": date, "type": shipment_type})
+		result = self.send("getPnp", pnpRequest={"authData": self.auth, "date": date, "type": "ALL"})
 		return base64.b64decode(result.fileData)
 
 

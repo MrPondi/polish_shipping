@@ -114,7 +114,7 @@ def get_pickup(shipment: str) -> dict:
 	}
 
 
-def get_first_pickup_date(company: str | None = None) -> date | None:
+def get_first_pickup_date(company: str | None) -> date | None:
 	"""
 	The first day parcels sent from a Company can be picked up: today, on a workday before the cut-off of
 	Shipping Settings, else the next workday, as ERPNext Shipping gives a new Shipment its pickup date
@@ -127,7 +127,7 @@ def get_holiday_list(company: str | None) -> str | None:
 	return frappe.get_cached_value("Company", company, "default_holiday_list") if company else None
 
 
-def check_pickup_date(pickup_date, companies: Iterable[str | None] = (None,)) -> date:
+def check_pickup_date(pickup_date, companies: Iterable[str | None]) -> date:
 	"""
 	The day parcels are sent, which can't be in the past, nor today once parcels can't be picked up today any
 	more: after the cut-off of Shipping Settings, or on a day that isn't a workday of the Companies they are sent
@@ -135,7 +135,7 @@ def check_pickup_date(pickup_date, companies: Iterable[str | None] = (None,)) ->
 	"""
 	day = check_not_past(pickup_date)
 	if day == getdate(today()):
-		for company in set(companies) or {None}:
+		for company in set(companies):
 			check_same_day_pickup(day, get_holiday_list(company))
 	return day
 

@@ -17,7 +17,6 @@ from polish_shipping.dhl24.tests.utils import (
 	live_switch,
 	make_shipment,
 )
-from polish_shipping.patches.mark_unfinished_dhl24_bookings import legacy_attempt
 
 
 def make_booked_shipment(shipment_id: str, **values):
@@ -30,12 +29,16 @@ def cancel(shipment):
 	delete_cancelled_shipment(shipment)
 
 
-def comments(shipment) -> list[str]:
+def comments_on(doctype: str, name: str, comment_type: str = "Comment") -> list[str]:
 	return frappe.get_all(
 		"Comment",
-		filters={"reference_doctype": "Shipment", "reference_name": shipment.name, "comment_type": "Comment"},
+		filters={"reference_doctype": doctype, "reference_name": name, "comment_type": comment_type},
 		pluck="content",
 	)
+
+
+def comments(shipment, comment_type: str = "Comment") -> list[str]:
+	return comments_on("Shipment", shipment.name, comment_type)
 
 
 def refused(*ids, error="Kurier w drodze"):
@@ -212,18 +215,6 @@ class TestDeleteCancelledShipment(DHL24TestCase):
 		self.client.get_my_shipments.assert_not_called()
 
 
-def comments_of_type(shipment, comment_type: str) -> list[str]:
-	return frappe.get_all(
-		"Comment",
-		filters={
-			"reference_doctype": "Shipment",
-			"reference_name": shipment.name,
-			"comment_type": comment_type,
-		},
-		pluck="content",
-	)
-
-
 class TestDeleteEarlierBooking(DHL24TestCase):
 	"""The cancel of a Shipment that isn't booked, whose booking stopped before DHL24's answer was saved"""
 
@@ -252,7 +243,7 @@ class TestDeleteEarlierBooking(DHL24TestCase):
 		self.client.delete_shipments.assert_called_once_with(["90000000007"])
 		self.log_error.assert_not_called()
 		self.assertEqual(comments(self.shipment), [])
-		[info] = comments_of_type(self.shipment, "Info")
+		[info] = comments(self.shipment, "Info")
 		self.assertIn("90000000007", info)
 
 	def test_only_a_shipment_that_is_surely_this_shipments_is_deleted(self):
@@ -284,16 +275,16 @@ class TestDeleteEarlierBooking(DHL24TestCase):
 		for shipment_id in ("90000000005", "90000000006", "90000000007", "90000000008"):
 			self.assertNotIn(shipment_id, comment)
 
-	def test_a_shipment_found_by_the_shipments_name_alone_isnt_deleted(self):
-		# A booking from before the reference had the site's mark: another site's Shipment could have the name
-		self.shipment.db_set(ATTEMPT_FIELD, legacy_attempt(self.shipment.creation), update_modified=False)
+	def test_a_shipment_that_carries_the_name_alone_isnt_deleted(self):
+		# Without this site's mark, it may be another site's Shipment of the same name
 		self.at_dhl24(labels_data("90000000007", self.shipment.name, self.day, reference=self.shipment.name))
 
 		cancel(self.shipment)
 
 		self.client.delete_shipments.assert_not_called()
-		[comment] = comments(self.shipment)
-		self.assertIn("90000000007", comment)
+		self.assertEqual(comments(self.shipment), [])
+		[info] = comments(self.shipment, "Info")
+		self.assertIn(booking_reference(self.shipment.name), info)
 
 	def test_nothing_at_dhl24_is_said(self):
 		cancel(self.shipment)
@@ -301,7 +292,7 @@ class TestDeleteEarlierBooking(DHL24TestCase):
 		self.client.get_my_shipments.assert_called_once()
 		self.client.delete_shipments.assert_not_called()
 		self.assertEqual(comments(self.shipment), [])
-		[info] = comments_of_type(self.shipment, "Info")
+		[info] = comments(self.shipment, "Info")
 		self.assertIn(booking_reference(self.shipment.name), info)
 
 	def test_the_attempt_is_read_from_the_database(self):
@@ -346,7 +337,7 @@ class TestDeleteEarlierBooking(DHL24TestCase):
 				self.log_error.assert_called_once()
 				[comment] = comments(shipment)
 				self.assertIn("90000000007", comment)
-				self.assertEqual(comments_of_type(shipment, "Info"), [])
+				self.assertEqual(comments(shipment, "Info"), [])
 
 	def test_a_site_that_doesnt_call_dhl24_comments_the_reference(self):
 		with live_switch(False):
@@ -439,14 +430,6 @@ def add_delivery_note_row(delivery_note: str, sales_order: str | None = None):
 	)
 	row.name = frappe.generate_hash(length=10)
 	row.db_insert()
-
-
-def comments_on(doctype: str, name: str) -> list[str]:
-	return frappe.get_all(
-		"Comment",
-		filters={"reference_doctype": doctype, "reference_name": name, "comment_type": "Comment"},
-		pluck="content",
-	)
 
 
 class TestReportReturnedParcel(DHL24TestCase):
