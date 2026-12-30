@@ -9,8 +9,18 @@ DHL_TRACKING_URL = "https://mojdhl.pl/sprawdz?paczki={{ tracking_number }}"
 
 
 def after_install():
-	create_custom_fields(get_custom_fields())
+	make_custom_fields()
 	make_parcel_service()
+
+
+def after_migrate():
+	# A field added since the app was installed
+	make_custom_fields()
+
+
+def make_custom_fields():
+	# Only the fields that differ are saved
+	create_custom_fields(get_custom_fields())
 
 
 def make_parcel_service():
