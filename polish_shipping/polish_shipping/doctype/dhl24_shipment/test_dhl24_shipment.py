@@ -6,6 +6,7 @@ import json
 import frappe
 from frappe.desk import reportview
 from frappe.utils import add_days, today
+from frappe.utils.user import UserPermissions
 
 from polish_shipping.dhl24.tests.utils import DHL24TestCase, make_shipment
 from polish_shipping.polish_shipping.doctype.dhl24_shipment.dhl24_shipment import DHL24Shipment
@@ -118,12 +119,19 @@ class TestDHL24Shipment(DHL24TestCase):
 		self.assertEqual((row["name"], row["state"], row["city"]), (shipment.name, "To Book", "Warszawa"))
 		self.assertEqual(reportview.get_count(), 1)
 
+	def test_the_desk_has_a_route_to_the_list(self):
+		# The desk makes routes only of the doctypes in the user's can_read, which leaves out read_only ones
+		user = UserPermissions("Administrator")
+		user.build_permissions()
+		self.assertIn("DHL24 Shipment", user.can_read)
+		self.assertNotIn("DHL24 Shipment", user.can_create)
+
 	def test_row_as_a_document(self):
 		shipment = make_shipment()
 
 		row = frappe.get_doc("DHL24 Shipment", shipment.name)
 
-		self.assertEqual((row.state, row.city), ("To Book", "Warszawa"))
+		self.assertEqual((row.state, row.city, row.docstatus), ("To Book", "Warszawa", 1))
 		self.assertRaises(frappe.ValidationError, row.save)
 		self.assertRaises(
 			frappe.DoesNotExistError, frappe.get_doc, "DHL24 Shipment", "_Test No Such Shipment"

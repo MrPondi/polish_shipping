@@ -215,5 +215,6 @@ class TestBookCourier(DHL24TestCase):
 
 		pickup = get_pickup(self.make_booked_shipment("2").name)
 		self.assertEqual(
-			(pickup["pickup_from"], pickup["pickup_to"], pickup["pickup_type"]), ("09:00", "17:00", "Pickup")
+			(pickup["pickup_from"], pickup["pickup_to"], pickup["pickup_type"]),
+			("09:00:00", "17:00:00", "Pickup"),
 		)

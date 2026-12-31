@@ -31,7 +31,20 @@ frappe.listview_settings["DHL24 Shipment"] = {
 		);
 		listview.page.add_actions_menu_item(
 			__("Book Courier"),
-			() => with_dhl24((dhl24) => dhl24.book_courier(selected(), refresh)),
+			() => {
+				const booked = listview
+					.get_checked_items()
+					.filter((row) => row.state === "Courier Booked");
+				if (booked.length) {
+					frappe.throw(
+						__(
+							"A courier is booked already for {0}. Select only Shipments without one.",
+							[booked.map((row) => frappe.utils.escape_html(row.name)).join(", ")]
+						)
+					);
+				}
+				with_dhl24((dhl24) => dhl24.book_courier(selected(), refresh));
+			},
 			false
 		);
 		listview.page.add_actions_menu_item(

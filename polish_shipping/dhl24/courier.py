@@ -204,7 +204,8 @@ def get_pickup(shipment: str) -> dict:
 	"""
 	The pickup day and hours the Book and Book Courier dialogs start with, from a Shipment: its own day, unless
 	parcels can't be picked up on it any more, when it is the first day they can be (get_first_pickup_date). Parcels
-	the shop takes to DHL itself wait for no courier, and can go today whatever the time.
+	the shop takes to DHL itself wait for no courier, and can go today whatever the time. The hours are with
+	seconds, as the desk's Time fields take them.
 	"""
 	frappe.has_permission("Shipment", "read", doc=shipment, throw=True)
 	doc = frappe.db.get_value(
@@ -225,8 +226,8 @@ def get_pickup(shipment: str) -> dict:
 		day = None
 	return {
 		"pickup_date": day.isoformat() if day else None,
-		"pickup_from": format_time(doc.pickup_from) if doc.pickup_from else "09:00",
-		"pickup_to": format_time(doc.pickup_to) if doc.pickup_to else "17:00",
+		"pickup_from": get_time(doc.pickup_from or "09:00").strftime("%H:%M:%S"),
+		"pickup_to": get_time(doc.pickup_to or "17:00").strftime("%H:%M:%S"),
 		"pickup_type": doc.pickup_type,
 	}
 
